@@ -72,8 +72,26 @@ jobs:
             throw 'Unexpected synchronized Chromium commit'
           }
 
-      - name: Prepare the Thumb-2 source and verify the Chromium CDM objects
+      - name: Apply the patches, verify the host tools, and generate the Thumb-2 build files
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: ./deps/test-rt81-arm32-build.ps1
+
+      - name: Build and verify the Chromium CDM objects
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Location -LiteralPath $env:CHROMIUM_SRC
+          $out = $env:CHROMIUM_OUT
+          $sources = @('media_foundation_cdm', 'media_foundation_cdm_factory', 'media_foundation_cdm_session')
+          $objects = foreach ($name in $sources) { "obj/media/cdm/cdm/$name.obj" }
+          autoninja -C $out @objects
+          if ($LASTEXITCODE -ne 0) { throw 'ARM32 CDM compilation failed' }
+          foreach ($object in $objects) {
+            $headers = & $env:VENETIUM_LLVM_READOBJ --file-headers "$out/$object"
+            if ($LASTEXITCODE -ne 0 -or ($headers -join "`n") -notmatch 'Machine: IMAGE_FILE_MACHINE_ARMNT') {
+              throw "Expected Thumb-2 object $object"
+            }
+            "Verified Windows ARM32 object $object"
+          }

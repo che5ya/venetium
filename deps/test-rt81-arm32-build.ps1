@@ -91,14 +91,5 @@ foreach ($option in $overrides.Keys) {
 }
 Set-Content -LiteralPath "$out/args.gn" -Encoding utf8 -Value $argsText
 Invoke-Native { gn gen $out }
-
-$sources = @('media_foundation_cdm', 'media_foundation_cdm_factory', 'media_foundation_cdm_session')
-$objects = foreach ($name in $sources) { "obj/media/cdm/cdm/$name.obj" }
-Invoke-Native { autoninja -C $out @objects }
-foreach ($object in $objects) {
-    $headers = Invoke-Native { & "$llvm/bin/llvm-readobj.exe" --file-headers "$out/$object" }
-    if (($headers -join "`n") -notmatch 'Machine: IMAGE_FILE_MACHINE_ARMNT') {
-        throw "Expected Thumb-2 object $object"
-    }
-    "Verified Windows ARM32 object $object"
-}
+"CHROMIUM_OUT=$out" >> $env:GITHUB_ENV
+"VENETIUM_LLVM_READOBJ=$llvm/bin/llvm-readobj.exe" >> $env:GITHUB_ENV
