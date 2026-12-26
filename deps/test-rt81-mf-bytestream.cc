@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <dxgiformat.h>
 #include <mfapi.h>
+#include <mfcontentdecryptionmodule.h>
 #include <mferror.h>
 #include <mfidl.h>
 #include <mfmediaengine.h>
@@ -10,6 +11,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cwchar>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -144,6 +146,48 @@ HRESULT CheckResult(const char* step, HRESULT result) {
     }
   }
   return result;
+}
+
+HRESULT ProbeKeyFactories() {
+  ComPtr<IMFMediaEngineClassFactoryEx> legacy_factory;
+  HRESULT hr = CheckResult(
+      "Query the legacy PlayReady factory",
+      CoCreateInstance(CLSID_MFMediaEngineClassFactory, nullptr,
+                       CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&legacy_factory)));
+  if (FAILED(hr))
+    return hr;
+
+  // Test the SDK's optional parameter in this disposable CI process only.
+  BSTR legacy_system = SysAllocString(L"com.microsoft.playready");
+  if (!legacy_system)
+    return E_OUTOFMEMORY;
+  ComPtr<IMFMediaKeys> keys;
+  const HRESULT legacy_result = CheckResult(
+      "Create legacy PlayReady keys with the optional store path omitted",
+      legacy_factory->CreateMediaKeys(legacy_system, nullptr, &keys));
+  SysFreeString(legacy_system);
+  if (keys)
+    keys->Shutdown();
+
+  ComPtr<IMFMediaEngineClassFactory4> modern_factory;
+  hr = CheckResult("Query the modern CDM factory interface",
+                   legacy_factory.As(&modern_factory));
+  if (SUCCEEDED(hr)) {
+    constexpr wchar_t kModernPlayReady[] = L"com.microsoft.playready.recommendation";
+    ComPtr<IMFContentDecryptionModuleFactory> cdm_factory;
+    hr = CheckResult("Create the modern PlayReady CDM factory",
+                     modern_factory->CreateContentDecryptionModuleFactory(
+                         kModernPlayReady, IID_PPV_ARGS(&cdm_factory)));
+    if (SUCCEEDED(hr) && cdm_factory) {
+      std::printf("Modern PlayReady reports key system support: %s\n",
+                  cdm_factory->IsTypeSupported(kModernPlayReady, nullptr)
+                      ? "yes" : "no");
+    }
+  }
+
+  if (SUCCEEDED(legacy_result) && !keys)
+    return E_UNEXPECTED;
+  return legacy_result;
 }
 
 HRESULT CreateMemoryStream(const wchar_t* filename, IStream** result) {
@@ -317,7 +361,11 @@ int wmain(int argc, wchar_t** argv) {
     return 1;
   hr = CheckResult("Start Media Foundation", MFStartup(MF_VERSION));
   if (SUCCEEDED(hr)) {
-    hr = OpenByteStream(argv[1], argc == 3 ? argv[2] : nullptr);
+    if (argc == 2 && std::wcscmp(argv[1], L"--key-factories") == 0) {
+      hr = ProbeKeyFactories();
+    } else {
+      hr = OpenByteStream(argv[1], argc == 3 ? argv[2] : nullptr);
+    }
     MFShutdown();
   }
   CoUninitialize();

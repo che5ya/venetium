@@ -36,3 +36,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Probe build failed with exit $LASTEXITCODE" }
           & ./rt81-mf-bytestream.exe $fixture
           if ($LASTEXITCODE -ne 0) { throw "Memory byte stream check failed with exit $LASTEXITCODE" }
+
+      - name: Compare legacy key initialization with the modern PlayReady factory
+        shell: pwsh
+        run: |
+          Set-Location -LiteralPath $env:RUNNER_TEMP
+          & ./rt81-mf-bytestream.exe '--key-factories'
+          if ($LASTEXITCODE -ne 0) { throw "Legacy PlayReady initialization failed with exit $LASTEXITCODE" }
