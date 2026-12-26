@@ -1,0 +1,127 @@
+name: RT 8.1 PlayReady session tests
+
+on:
+  push:
+    branches: [codex/rt81-playready-tests]
+    paths:
+      - .github/workflows/rt81-playready-tests.yml
+      - patches/experimental/rt81-playready-sessions.patch
+
+permissions:
+  contents: read
+
+jobs:
+  session-tests:
+    runs-on: windows-2022
+    timeout-minutes: 345
+    env:
+      DEPOT_TOOLS_UPDATE: '0'
+      DEPOT_TOOLS_WIN_TOOLCHAIN: '0'
+      GYP_MSVS_VERSION: '2022'
+      CHROMIUM_COMMIT: a432ac4385eeea1fffb88bb8785f778918a1a322
+      DEPOT_TOOLS_COMMIT: f16280dcfa3b87960a46ddd57f019f0f6a66c683
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+
+      - name: Synchronize pinned Chromium and Windows build tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Invoke-Native([scriptblock] $Command) {
+            & $Command
+            if ($LASTEXITCODE -ne 0) { throw "Exit ${LASTEXITCODE}: $Command" }
+          }
+
+          $root = Join-Path $env:RUNNER_TEMP 'c'
+          $depot = Join-Path $root 'depot_tools'
+          $src = Join-Path $root 'src'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $env:vs2022_install = & $vswhere -version '[17.0,18.0)' -latest -products '*' -property installationPath
+          if (-not $env:vs2022_install) { throw 'Visual Studio 2022 was not found' }
+          "vs2022_install=$env:vs2022_install" >> $env:GITHUB_ENV
+          "CHROMIUM_SRC=$src" >> $env:GITHUB_ENV
+
+          New-Item -ItemType Directory -Path $depot, $src | Out-Null
+          Invoke-Native { git config --global core.longpaths true }
+          Invoke-Native { git config --global core.autocrlf false }
+          Invoke-Native { git -C $depot init }
+          Invoke-Native { git -C $depot fetch --depth=1 https://chromium.googlesource.com/chromium/tools/depot_tools.git $env:DEPOT_TOOLS_COMMIT }
+          Invoke-Native { git -C $depot checkout --detach FETCH_HEAD }
+          $env:Path = "$depot;$env:Path"
+          $depot >> $env:GITHUB_PATH
+
+          $remote = 'https://github.com/chromium/chromium.git'
+          Invoke-Native { git -C $src init }
+          Invoke-Native { git -C $src remote add origin $remote }
+          Invoke-Native { git -C $src fetch --depth=1 origin $env:CHROMIUM_COMMIT }
+          Invoke-Native { git -C $src checkout --detach FETCH_HEAD }
+          Set-Location $root
+          Invoke-Native { gclient config --name src $remote }
+          Invoke-Native { gclient sync --no-history --revision "src@$env:CHROMIUM_COMMIT" }
+          $commit = git -C $src rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $commit -ne $env:CHROMIUM_COMMIT) {
+            throw 'Unexpected synchronized Chromium commit'
+          }
+
+      - name: Build and run the patched session tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Invoke-Native([scriptblock] $Command) {
+            & $Command
+            if ($LASTEXITCODE -ne 0) { throw "Exit ${LASTEXITCODE}: $Command" }
+          }
+
+          Set-Location $env:CHROMIUM_SRC
+          $patch = Join-Path $env:GITHUB_WORKSPACE 'patches\experimental\rt81-playready-sessions.patch'
+          Invoke-Native { git -c core.autocrlf=false apply --check $patch }
+          Invoke-Native { git -c core.autocrlf=false apply $patch }
+
+          # Build only the Media Foundation session test instead of all media suites.
+          @'
+
+          test("rt81_playready_session_tests") {
+            sources = [ "win/media_foundation_cdm_session_unittest.cc" ]
+            configs += [
+              "//build/config/compiler:no_exit_time_destructors",
+              "//media:media_config",
+            ]
+            deps = [
+              "//base/test:test_support",
+              "//media:test_support",
+              "//media/test:run_all_unittests",
+              "//testing/gmock",
+              "//testing/gtest",
+            ]
+          }
+          '@ | Add-Content -LiteralPath 'media/cdm/BUILD.gn' -Encoding utf8
+
+          $out = 'out/rt81_session_tests'
+          New-Item -ItemType Directory -Path $out | Out-Null
+          @'
+          is_debug = false
+          is_component_build = true
+          symbol_level = 0
+          target_cpu = "x64"
+          use_remoteexec = false
+          '@ | Set-Content -LiteralPath "$out/args.gn" -Encoding utf8
+          Invoke-Native { gn gen $out }
+          Invoke-Native { autoninja -C $out rt81_playready_session_tests }
+          $testExe = "$out/rt81_playready_session_tests.exe"
+          $summary = Join-Path $env:RUNNER_TEMP 'rt81-playready-test-summary.json'
+          Invoke-Native { & $testExe '--gtest_filter=MediaFoundationLegacyCdmSessionTest.*' "--test-launcher-summary-output=$summary" }
+          $results = (Get-Content -LiteralPath $summary -Raw | ConvertFrom-Json -AsHashtable).per_iteration_data[0]
+          foreach ($name in @(
+            'RejectsMissingLicenseRequest',
+            'UpdateWaitsForKeyAdded',
+            'RejectsUpdateOnKeyError',
+            'CloseRejectsPendingUpdate'
+          )) {
+            $key = "MediaFoundationLegacyCdmSessionTest.$name"
+            if (-not $results.ContainsKey($key) -or $results[$key][-1].status -ne 'SUCCESS') {
+              throw "$key did not run successfully"
+            }
+            "Verified $key"
+          }
