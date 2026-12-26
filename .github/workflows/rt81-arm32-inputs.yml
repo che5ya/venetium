@@ -58,7 +58,9 @@ jobs:
 
           mkdir -p "$CR_SRC/third_party/ffmpeg" "$CR_SRC/third_party/opus/src/include"
           git -C "$CR_SRC/third_party/ffmpeg" init --quiet
-          git -C "$CR_SRC/third_party/ffmpeg" fetch --quiet --depth=1 +            https://chromium.googlesource.com/chromium/third_party/ffmpeg.git +            ad41607c61898cf7150e0fb20fe4bbabd44922a3
+          ffmpeg_repo=https://chromium.googlesource.com/chromium/third_party/ffmpeg.git
+          ffmpeg_revision=ad41607c61898cf7150e0fb20fe4bbabd44922a3
+          git -C "$CR_SRC/third_party/ffmpeg" fetch --quiet --depth=1 "$ffmpeg_repo" "$ffmpeg_revision"
           git -C "$CR_SRC/third_party/ffmpeg" -c core.autocrlf=false checkout --quiet --detach FETCH_HEAD
           opus=https://raw.githubusercontent.com/chromium/chromium/a432ac4385eeea1fffb88bb8785f778918a1a322/third_party/opus/src/include
           for header in opus.h opus_custom.h opus_defines.h opus_multistream.h opus_projection.h opus_types.h; do
