@@ -8,6 +8,7 @@ on:
       - deps/test-rt81-mf-bytestream.cc
       - deps/rt81-test.mp4
       - deps/rt81-test-audio.mp4
+      - deps/rt81-test-video-cenc.mp4
 
 permissions:
   contents: read
@@ -46,3 +47,12 @@ jobs:
           $audio = Join-Path $env:GITHUB_WORKSPACE 'deps\rt81-test-audio.mp4'
           & ./rt81-mf-bytestream.exe '--aggregate-sources' $video $audio
           if ($LASTEXITCODE -ne 0) { throw "Native aggregate check failed with exit $LASTEXITCODE" }
+
+      - name: Check that aggregation requires a protected environment for generated encrypted video
+        shell: pwsh
+        run: |
+          Set-Location -LiteralPath $env:RUNNER_TEMP
+          $video = Join-Path $env:GITHUB_WORKSPACE 'deps\rt81-test-video-cenc.mp4'
+          $audio = Join-Path $env:GITHUB_WORKSPACE 'deps\rt81-test-audio.mp4'
+          & ./rt81-mf-bytestream.exe '--aggregate-protected' $video $audio
+          if ($LASTEXITCODE -ne 0) { throw "Protected environment check failed with exit $LASTEXITCODE" }

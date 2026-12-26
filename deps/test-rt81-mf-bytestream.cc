@@ -274,8 +274,17 @@ HRESULT CheckAudioVideoTracks(IMFMediaSource* source) {
   return count == 2 && audio == 1 && video == 1 ? S_OK : E_UNEXPECTED;
 }
 
+HRESULT CheckProtectedEnvironment(IMFMediaSource* source) {
+  ComPtr<IMFPresentationDescriptor> descriptor;
+  const HRESULT hr = source->CreatePresentationDescriptor(&descriptor);
+  if (FAILED(hr))
+    return hr;
+  return MFRequireProtectedEnvironment(descriptor.Get());
+}
+
 HRESULT CheckNativeAggregate(const wchar_t* video_path,
-                             const wchar_t* audio_path) {
+                             const wchar_t* audio_path,
+                             bool expect_protected) {
   ComPtr<IMFSourceResolver> resolver;
   HRESULT hr = MFCreateSourceResolver(&resolver);
   if (FAILED(hr))
@@ -284,6 +293,12 @@ HRESULT CheckNativeAggregate(const wchar_t* video_path,
   hr = ResolveMp4Source(resolver.Get(), L"rt81-test.mp4", video_path, &video);
   if (FAILED(hr))
     return hr;
+  if (expect_protected) {
+    hr = CheckResult("Check that the generated encrypted input requires protection",
+                     CheckProtectedEnvironment(video.Get()));
+    if (hr != S_OK)
+      return FAILED(hr) ? hr : E_UNEXPECTED;
+  }
   ComPtr<IMFMediaSource> audio;
   hr = ResolveMp4Source(resolver.Get(), L"rt81-test-audio.mp4", audio_path,
                         &audio);
@@ -310,8 +325,17 @@ HRESULT CheckNativeAggregate(const wchar_t* video_path,
                    CheckAudioVideoTracks(aggregate.Get()));
   if (SUCCEEDED(hr)) {
     ComPtr<IMFTrustedInput> trusted_input;
-    CheckResult("Query the clear aggregate for IMFTrustedInput",
-                aggregate.As(&trusted_input));
+    const HRESULT trusted = CheckResult("Query the aggregate for IMFTrustedInput",
+                                        aggregate.As(&trusted_input));
+    if (expect_protected) {
+      hr = trusted;
+      if (SUCCEEDED(hr)) {
+        hr = CheckResult("Check that the aggregate still requires protection",
+                         CheckProtectedEnvironment(aggregate.Get()));
+        if (hr == S_FALSE)
+          hr = E_UNEXPECTED;
+      }
+    }
   }
   aggregate->Shutdown();
   return hr;
@@ -459,8 +483,11 @@ HRESULT OpenByteStream(const wchar_t* filename, const wchar_t* store) {
 }
 
 int wmain(int argc, wchar_t** argv) {
-  const bool aggregate = argc == 4 &&
-                         std::wcscmp(argv[1], L"--aggregate-sources") == 0;
+  const bool expect_protected =
+      argc == 4 && std::wcscmp(argv[1], L"--aggregate-protected") == 0;
+  const bool aggregate = expect_protected ||
+                         (argc == 4 &&
+                          std::wcscmp(argv[1], L"--aggregate-sources") == 0);
   if (argc != 2 && argc != 3 && !aggregate)
     return 2;
   HRESULT hr = CheckResult("Initialize COM",
@@ -470,7 +497,7 @@ int wmain(int argc, wchar_t** argv) {
   hr = CheckResult("Start Media Foundation", MFStartup(MF_VERSION));
   if (SUCCEEDED(hr)) {
     if (aggregate) {
-      hr = CheckNativeAggregate(argv[2], argv[3]);
+      hr = CheckNativeAggregate(argv[2], argv[3], expect_protected);
     } else if (argc == 2 && std::wcscmp(argv[1], L"--key-factories") == 0) {
       hr = ProbeKeyFactories();
     } else {
