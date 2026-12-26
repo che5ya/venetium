@@ -54,9 +54,19 @@ foreach ($name in @($llvmName, $rustName)) {
 Invoke-Native { gh run download 51886504469 --repo $env:GITHUB_REPOSITORY --name rt81-windows-bindgen --dir $bindgen }
 Remove-Item Env:GH_TOKEN
 Assert-FileHash "$bindgen/bin/bindgen.exe" 'c962b504c37c9d031bdc5acc4e902486be221e06ed8c58b01d9b0f5868384f43'
-Assert-FileHash "$bindgen/bin/libclang.dll" (Get-FileHash "$llvm/bin/libclang.dll").Hash
 $rustfmt = Invoke-Native { rustup which --toolchain stable rustfmt }
+$rustfmtBin = Split-Path -Parent $rustfmt
 Copy-Item -LiteralPath $rustfmt -Destination "$bindgen/bin/rustfmt.exe"
+Get-ChildItem -LiteralPath $rustfmtBin -Filter '*.dll' -File | ForEach-Object {
+    if ($_.Name -ne 'libclang.dll') {
+        Copy-Item -LiteralPath $_.FullName -Destination "$bindgen/bin"
+    }
+}
+Assert-FileHash "$bindgen/bin/libclang.dll" (Get-FileHash "$llvm/bin/libclang.dll").Hash
+$formatProbe = Join-Path $root 'rustfmt-probe.rs'
+'pub fn probe() {}' | Set-Content -LiteralPath $formatProbe -Encoding utf8
+Invoke-Native { & "$bindgen/bin/rustfmt.exe" --version }
+Invoke-Native { & "$bindgen/bin/rustfmt.exe" $formatProbe '--config=normalize_doc_attributes=true' }
 
 $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits/10'
 foreach ($required in @('Include/10.0.26100.0/um/mfmediaengine.h', 'Lib/10.0.19041.0/um/arm/mfuuid.lib')) {
