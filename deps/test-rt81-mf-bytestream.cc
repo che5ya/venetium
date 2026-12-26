@@ -1,0 +1,141 @@
+#include <windows.h>
+#include <dxgiformat.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfmediaengine.h>
+#include <wrl.h>
+
+#include <atomic>
+#include <cstdio>
+
+using Microsoft::WRL::ClassicCom;
+using Microsoft::WRL::ComPtr;
+using Microsoft::WRL::Make;
+using Microsoft::WRL::RuntimeClass;
+using Microsoft::WRL::RuntimeClassFlags;
+
+class EngineNotify final
+    : public RuntimeClass<RuntimeClassFlags<ClassicCom>, IMFMediaEngineNotify> {
+ public:
+  EngineNotify() : complete_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+  ~EngineNotify() override {
+    if (complete_)
+      CloseHandle(complete_);
+  }
+
+  STDMETHODIMP EventNotify(DWORD event, DWORD_PTR, DWORD) override {
+    if (event == MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA ||
+        event == MF_MEDIA_ENGINE_EVENT_ERROR) {
+      event_.store(event);
+      SetEvent(complete_);
+    }
+    return S_OK;
+  }
+
+  HANDLE complete() const { return complete_; }
+  DWORD event() const { return event_.load(); }
+
+ private:
+  HANDLE complete_;
+  std::atomic<DWORD> event_{0};
+};
+
+HRESULT CheckResult(const char* step, HRESULT result) {
+  std::printf("%s returned 0x%08lX\n", step,
+              static_cast<unsigned long>(result));
+  return result;
+}
+
+HRESULT LoadMediaStream(IMFMediaEngine* engine, const wchar_t* filename,
+                        const EngineNotify& notify) {
+  ComPtr<IMFByteStream> stream;
+  HRESULT hr = MFCreateFile(MF_ACCESSMODE_READ, MF_OPENMODE_FAIL_IF_NOT_EXIST,
+                            MF_FILEFLAGS_NONE, filename, &stream);
+  if (FAILED(hr))
+    return hr;
+
+  ComPtr<IMFMediaEngineEx> engine_ex;
+  hr = engine->QueryInterface(IID_PPV_ARGS(&engine_ex));
+  if (FAILED(hr))
+    return hr;
+
+  engine->SetPreload(MF_MEDIA_ENGINE_PRELOAD_AUTOMATIC);
+  BSTR url = SysAllocString(L"rt81-test.mp4");
+  if (!url)
+    return E_OUTOFMEMORY;
+  hr = engine_ex->SetSourceFromByteStream(stream.Get(), url);
+  SysFreeString(url);
+  if (FAILED(hr))
+    return hr;
+
+  if (WaitForSingleObject(notify.complete(), 15000) != WAIT_OBJECT_0)
+    return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+  if (notify.event() == MF_MEDIA_ENGINE_EVENT_ERROR) {
+    ComPtr<IMFMediaError> error;
+    hr = engine->GetError(&error);
+    if (FAILED(hr))
+      return hr;
+    const HRESULT error_code = error ? error->GetExtendedErrorCode() : E_FAIL;
+    return FAILED(error_code) ? error_code : E_FAIL;
+  }
+  DWORD width = 0;
+  DWORD height = 0;
+  hr = engine->GetNativeVideoSize(&width, &height);
+  if (FAILED(hr))
+    return hr;
+  std::printf("Native MPEG-4 source reported %lux%lu\n", width, height);
+  return width == 64 && height == 64 ? S_OK : E_UNEXPECTED;
+}
+
+HRESULT OpenByteStream(const wchar_t* filename) {
+  ComPtr<IMFMediaEngineClassFactory> factory;
+  HRESULT hr = CoCreateInstance(CLSID_MFMediaEngineClassFactory, nullptr,
+                                CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
+  if (FAILED(hr))
+    return hr;
+
+  auto notify = Make<EngineNotify>();
+  if (!notify || !notify->complete())
+    return E_OUTOFMEMORY;
+  ComPtr<IMFAttributes> attributes;
+  hr = MFCreateAttributes(&attributes, 3);
+  if (FAILED(hr))
+    return hr;
+  hr = attributes->SetUnknown(MF_MEDIA_ENGINE_CALLBACK, notify.Get());
+  if (FAILED(hr))
+    return hr;
+  hr = attributes->SetUINT32(MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT,
+                             DXGI_FORMAT_B8G8R8A8_UNORM);
+  if (FAILED(hr))
+    return hr;
+  hr = attributes->SetUINT32(MF_MEDIA_ENGINE_CONTENT_PROTECTION_FLAGS,
+                             MF_MEDIA_ENGINE_ENABLE_PROTECTED_CONTENT);
+  if (FAILED(hr))
+    return hr;
+
+  ComPtr<IMFMediaEngine> engine;
+  hr = CheckResult("Create Media Engine with protected content enabled",
+                   factory->CreateInstance(0, attributes.Get(), &engine));
+  if (FAILED(hr))
+    return hr;
+
+  hr = LoadMediaStream(engine.Get(), filename, *notify.Get());
+  engine->Shutdown();
+  return hr;
+}
+
+int wmain(int argc, wchar_t** argv) {
+  if (argc != 2)
+    return 2;
+  HRESULT hr = CheckResult("Initialize COM",
+                           CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+  if (FAILED(hr))
+    return 1;
+  hr = CheckResult("Start Media Foundation", MFStartup(MF_VERSION));
+  if (SUCCEEDED(hr)) {
+    hr = CheckResult("Read fragmented MP4 from a byte stream", OpenByteStream(argv[1]));
+    MFShutdown();
+  }
+  CoUninitialize();
+  return FAILED(hr) ? 1 : 0;
+}

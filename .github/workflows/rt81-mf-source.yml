@@ -1,11 +1,12 @@
-name: Verify the Media Foundation native source interface
+name: Verify the Media Foundation fragmented MP4 source
 
 on:
   push:
     branches: [codex/rt81-mf-source]
     paths:
       - .github/workflows/rt81-mf-source.yml
-      - deps/test-rt81-mf-source.cc
+      - deps/test-rt81-mf-bytestream.cc
+      - deps/rt81-test.mp4
 
 permissions:
   contents: read
@@ -19,7 +20,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Query the native Media Source Extension as an IMFMediaSource
+      - name: Open a fragmented MP4 byte stream in the Media Engine
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -27,8 +28,9 @@ jobs:
           $vs = & $vswhere -latest -products '*' -property installationPath
           if (-not $vs) { throw 'Visual Studio was not found' }
           $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
-          $source = Join-Path $env:GITHUB_WORKSPACE 'deps\test-rt81-mf-source.cc'
+          $source = Join-Path $env:GITHUB_WORKSPACE 'deps\test-rt81-mf-bytestream.cc'
+          $fixture = Join-Path $env:GITHUB_WORKSPACE 'deps\rt81-test.mp4'
           Set-Location -LiteralPath $env:RUNNER_TEMP
-          $commands = 'call "{0}" 10.0.26100.0 && cl /nologo /W4 /WX /EHsc "{1}" /Fe:rt81-mf-source.exe /link mfplat.lib mfuuid.lib ole32.lib && rt81-mf-source.exe' -f $vcvars, $source
+          $commands = 'call "{0}" 10.0.26100.0 && cl /nologo /W4 /WX /EHsc "{1}" /Fe:rt81-mf-bytestream.exe /link mfplat.lib mfuuid.lib ole32.lib oleaut32.lib && rt81-mf-bytestream.exe "{2}"' -f $vcvars, $source, $fixture
           & cmd.exe /d /c $commands
           if ($LASTEXITCODE -ne 0) { throw "Native source check failed with exit $LASTEXITCODE" }
