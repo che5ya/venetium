@@ -1,0 +1,83 @@
+name: RT 8.1 ARM32 generated inputs
+
+on:
+  push:
+    branches: [codex/rt81-arm32-inputs]
+    paths: [.github/workflows/rt81-arm32-inputs.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  ffmpeg:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare Windows ARM32 FFmpeg inputs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'venetium-arm32'
+          $llvm = 'rt2.4-23.1.1-rt2.4-arm32-win'
+          $release = 'https://github.com/hamed7ir/llvm-rt1/releases/download/rt2.4-23.1.1'
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $archive = Join-Path $root "$llvm.tar.gz"
+          Invoke-WebRequest -Uri "$release/$llvm.tar.gz" -OutFile $archive
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash -ne
+              '842b017095eb7790d1674a7870b02ee68799ae27e4b99bd4cf6f22c7f9d8f437') {
+            throw 'Unexpected SHA-256 for the patched LLVM archive'
+          }
+          tar -xf $archive -C $root
+          if ($LASTEXITCODE -ne 0) { throw 'LLVM extraction failed' }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -version '[17.0,18.0)' -latest -products '*' -property installationPath
+          if (-not $vs) { throw 'Visual Studio 2022 was not found' }
+          $msvc = Get-ChildItem -Path (Join-Path $vs 'VC\Tools\MSVC') -Directory -Filter '14.44.*' |
+            Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'lib\arm') } |
+            Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+          if (-not $msvc) { throw 'MSVC 14.44 ARM32 libraries were not found' }
+          "VENETIUM_MSVC=$($msvc.FullName)" >> $env:GITHUB_ENV
+          "VENETIUM_SDK=$(Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10')" >> $env:GITHUB_ENV
+
+      - name: Generate and check the FFmpeg configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$(cygpath -u "$RUNNER_TEMP")/venetium-arm32"
+          export CR_SRC="$root/src"
+          export RT21_BIN="$root/rt2.4-23.1.1-rt2.4-arm32-win/bin"
+          export EXPECT_CLANG=23.1.1-rt2.4
+          export MSVC_DIR="$(cygpath -m "$VENETIUM_MSVC")"
+          export SDK_DIR="$(cygpath -m "$VENETIUM_SDK")"
+          export WORK="$root/work"
+          export GEN_OUT="$root/generated"
+
+          mkdir -p "$CR_SRC/third_party/ffmpeg" "$CR_SRC/third_party/opus/src/include"
+          git -C "$CR_SRC/third_party/ffmpeg" init --quiet
+          git -C "$CR_SRC/third_party/ffmpeg" fetch --quiet --depth=1 +            https://chromium.googlesource.com/chromium/third_party/ffmpeg.git +            ad41607c61898cf7150e0fb20fe4bbabd44922a3
+          git -C "$CR_SRC/third_party/ffmpeg" -c core.autocrlf=false checkout --quiet --detach FETCH_HEAD
+          opus=https://raw.githubusercontent.com/chromium/chromium/a432ac4385eeea1fffb88bb8785f778918a1a322/third_party/opus/src/include
+          for header in opus.h opus_custom.h opus_defines.h opus_multistream.h opus_projection.h opus_types.h; do
+            curl --fail --silent --show-error --location "$opus/$header" -o "$CR_SRC/third_party/opus/src/include/$header"
+          done
+          bash deps/ffmpeg-win-arm.sh
+
+          # The config.h comment records absolute compiler/include paths, so
+          # only the other nine generated files can be byte-compared here.
+          expected=$(mktemp)
+          manifest="$(cygpath -u "$GITHUB_WORKSPACE")/deps/arm-inputs.tsv"
+          awk -F '\t' '$1 == "ffmpeg" && $2 !~ /\/config\.h$/ { print $3 "  " $2 }' "$manifest" > "$expected"
+          test "$(wc -l < "$expected")" -eq 9
+          (cd "$GEN_OUT" && sha256sum --check "$expected")
+          rm "$expected"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rt81-arm32-ffmpeg-config
+          path: ${{ runner.temp }}/venetium-arm32/generated
+          if-no-files-found: error
+          retention-days: 3
