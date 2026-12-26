@@ -344,10 +344,10 @@ index c9dd424..f9de7c0 100644
    static bool s_first_initialize_reported = false;
    if (!s_first_initialize_reported) {
 diff --git a/media/cdm/win/media_foundation_cdm_session.cc b/media/cdm/win/media_foundation_cdm_session.cc
-index be12c1c..76ccb45 100644
+index be12c1c..85d090e 100644
 --- a/media/cdm/win/media_foundation_cdm_session.cc
 +++ b/media/cdm/win/media_foundation_cdm_session.cc
-@@ -4,14 +4,18 @@
+@@ -4,16 +4,21 @@
  
  #include "media/cdm/win/media_foundation_cdm_session.h"
  
@@ -365,8 +365,11 @@ index be12c1c..76ccb45 100644
 +#include "base/win/scoped_bstr.h"
  #include "base/win/scoped_co_mem.h"
  #include "media/base/cdm_key_information.h"
++#include "media/base/cdm_promise.h"
  #include "media/base/win/mf_helpers.h"
-@@ -25,6 +29,10 @@ using Microsoft::WRL::ComPtr;
+ 
+ namespace media {
+@@ -25,6 +30,10 @@ using Microsoft::WRL::ComPtr;
  using Microsoft::WRL::MakeAndInitialize;
  using Microsoft::WRL::RuntimeClass;
  using Microsoft::WRL::RuntimeClassFlags;
@@ -377,7 +380,7 @@ index be12c1c..76ccb45 100644
  
  MF_MEDIAKEYSESSION_TYPE ToMFSessionType(CdmSessionType session_type) {
    switch (session_type) {
-@@ -95,6 +103,9 @@ CdmKeysInfo ToCdmKeysInfo(const MFMediaKeyStatus* key_statuses, int count) {
+@@ -95,6 +104,9 @@ CdmKeysInfo ToCdmKeysInfo(const MFMediaKeyStatus* key_statuses, int count) {
        DLOG(ERROR) << __func__ << ": Key ID with unsupported size ignored";
        continue;
      }
@@ -387,7 +390,7 @@ index be12c1c..76ccb45 100644
  
      GUID* key_id_guid = reinterpret_cast<GUID*>(key_status.pbKeyId);
      keys_info.push_back(std::make_unique<CdmKeyInformation>(
-@@ -105,6 +116,47 @@ CdmKeysInfo ToCdmKeysInfo(const MFMediaKeyStatus* key_statuses, int count) {
+@@ -105,6 +117,47 @@ CdmKeysInfo ToCdmKeysInfo(const MFMediaKeyStatus* key_statuses, int count) {
    return keys_info;
  }
  
@@ -435,7 +438,7 @@ index be12c1c..76ccb45 100644
  class SessionCallbacks final
      : public RuntimeClass<RuntimeClassFlags<ClassicCom>,
                            IMFContentDecryptionModuleSessionCallbacks> {
-@@ -165,6 +217,9 @@ MediaFoundationCdmSession::MediaFoundationCdmSession(
+@@ -165,6 +218,9 @@ MediaFoundationCdmSession::MediaFoundationCdmSession(
  }
  
  MediaFoundationCdmSession::~MediaFoundationCdmSession() {
@@ -445,7 +448,7 @@ index be12c1c..76ccb45 100644
    DVLOG_FUNC(1);
  }
  
-@@ -193,6 +248,21 @@ HRESULT MediaFoundationCdmSession::Initialize(
+@@ -193,6 +249,21 @@ HRESULT MediaFoundationCdmSession::Initialize(
    return S_OK;
  }
  
@@ -467,7 +470,7 @@ index be12c1c..76ccb45 100644
  HRESULT MediaFoundationCdmSession::GenerateRequest(
      EmeInitDataType init_data_type,
      const std::vector<uint8_t>& init_data,
-@@ -202,6 +272,40 @@ HRESULT MediaFoundationCdmSession::GenerateRequest(
+@@ -202,6 +273,40 @@ HRESULT MediaFoundationCdmSession::GenerateRequest(
  
    session_id_cb_ = std::move(session_id_cb);
  
@@ -508,7 +511,7 @@ index be12c1c..76ccb45 100644
    RETURN_IF_FAILED(WithUmaReported(
        mf_cdm_session_->GenerateRequest(
            InitDataTypeToString(init_data_type), init_data.data(),
-@@ -227,8 +331,56 @@ MediaFoundationCdmSession::Update(const std::vector<uint8_t>& response) {
+@@ -227,8 +332,56 @@ MediaFoundationCdmSession::Update(const std::vector<uint8_t>& response) {
    return S_OK;
  }
  
@@ -565,7 +568,7 @@ index be12c1c..76ccb45 100644
    RETURN_IF_FAILED(WithUmaReported(mf_cdm_session_->Close(), "CloseSession"));
    return S_OK;
  }
-@@ -257,8 +409,9 @@ void MediaFoundationCdmSession::OnSessionMessage(
+@@ -257,8 +410,9 @@ void MediaFoundationCdmSession::OnSessionMessage(
    }
  
    // If |session_id_| has not been set, set it now.
@@ -576,7 +579,7 @@ index be12c1c..76ccb45 100644
  
    CHECK(!session_id_.empty());
    session_message_cb_.Run(session_id_, message_type, message);
-@@ -273,17 +426,24 @@ void MediaFoundationCdmSession::OnSessionKeysChange() {
+@@ -273,17 +427,24 @@ void MediaFoundationCdmSession::OnSessionKeysChange() {
    }
  
    base::win::ScopedCoMem<MFMediaKeyStatus> key_statuses;
@@ -607,7 +610,7 @@ index be12c1c..76ccb45 100644
    // ScopedCoMem<MFMediaKeyStatus> only releases memory for |key_statuses|. We
    // need to manually release memory for |pbKeyId| here.
    for (UINT i = 0; i < count; ++i) {
-@@ -291,27 +451,81 @@ void MediaFoundationCdmSession::OnSessionKeysChange() {
+@@ -291,27 +452,81 @@ void MediaFoundationCdmSession::OnSessionKeysChange() {
      if (key_status.pbKeyId)
        CoTaskMemFree(key_status.pbKeyId);
    }
