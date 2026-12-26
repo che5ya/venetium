@@ -1,0 +1,34 @@
+name: Verify the Media Foundation native source interface
+
+on:
+  push:
+    branches: [codex/rt81-mf-source]
+    paths:
+      - .github/workflows/rt81-mf-source.yml
+      - deps/test-rt81-mf-source.cc
+
+permissions:
+  contents: read
+
+jobs:
+  source:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+
+      - name: Query the native Media Source Extension as an IMFMediaSource
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -property installationPath
+          if (-not $vs) { throw 'Visual Studio was not found' }
+          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          $source = Join-Path $env:GITHUB_WORKSPACE 'deps\test-rt81-mf-source.cc'
+          Set-Location -LiteralPath $env:RUNNER_TEMP
+          $commands = 'call "{0}" 10.0.26100.0 && cl /nologo /W4 /WX /EHsc "{1}" /Fe:rt81-mf-source.exe /link mfplat.lib mfuuid.lib ole32.lib && rt81-mf-source.exe' -f $vcvars, $source
+          & cmd.exe /d /c $commands
+          if ($LASTEXITCODE -ne 0) { throw "Native source check failed with exit $LASTEXITCODE" }
