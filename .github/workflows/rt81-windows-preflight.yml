@@ -1,0 +1,91 @@
+name: RT 8.1 Windows toolchain preflight
+
+on:
+  push:
+    branches: [codex/rt81-windows-preflight]
+    paths: [.github/workflows/rt81-windows-preflight.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - name: Verify patched LLVM and Rust can emit ARM32 objects
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $drive = [System.IO.DriveInfo]::new([System.IO.Path]::GetPathRoot($env:RUNNER_TEMP))
+          "Runner CPU count: $env:NUMBER_OF_PROCESSORS"
+          "Runner temporary drive free: $([math]::Round($drive.AvailableFreeSpace / 1GB, 1)) GiB"
+          $sdkIncludes = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\Include'
+          Get-ChildItem -Path $sdkIncludes -Directory | ForEach-Object { "Windows SDK headers: $($_.Name)" }
+
+          $tools = Join-Path $env:RUNNER_TEMP 'venetium-rt24'
+          New-Item -ItemType Directory -Path $tools | Out-Null
+          $release = 'https://github.com/hamed7ir/llvm-rt1/releases/download/rt2.4-23.1.1'
+          $llvm = 'rt2.4-23.1.1-rt2.4-arm32-win'
+          $rust = 'rustc-rt2.4-1.100.0-nightly-win64'
+          $sha256 = @{
+            $llvm = '842b017095eb7790d1674a7870b02ee68799ae27e4b99bd4cf6f22c7f9d8f437'
+            $rust = '10a1a4d85ffc560af85f0e550b1023ea92f7b806163a1c3ca2adae1837e7a515'
+          }
+          foreach ($name in @($llvm, $rust)) {
+            $archive = Join-Path $tools "$name.tar.gz"
+            Invoke-WebRequest -Uri "$release/$name.tar.gz" -OutFile $archive
+            if ((Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash -ne $sha256[$name]) {
+              throw "Unexpected SHA-256 for $name"
+            }
+            tar -xf $archive -C $tools
+            if ($LASTEXITCODE -ne 0) { throw "Could not extract $name" }
+          }
+
+          $clang = Join-Path $tools "$llvm\bin\clang-cl.exe"
+          $readobj = Join-Path $tools "$llvm\bin\llvm-readobj.exe"
+          $rustc = Join-Path $tools "$rust\bin\rustc.exe"
+          & $clang --version
+          if ($LASTEXITCODE -ne 0) { throw 'Patched clang-cl could not run' }
+          & $rustc --version
+          if ($LASTEXITCODE -ne 0) { throw 'Patched rustc could not run' }
+
+          Push-Location $tools
+          try {
+            @'
+          #include <windows.h>
+          #include <mfmediaengine.h>
+
+          HRESULT CreateLegacyKeys(IMFMediaEngineClassFactoryEx* factory,
+                                   BSTR key_system,
+                                   BSTR store,
+                                   IMFMediaKeys** keys) {
+            return factory->CreateMediaKeys(key_system, store, keys);
+          }
+
+          HRESULT BindLegacyKeys(IMFMediaEngineEME* engine, IMFMediaKeys* keys) {
+            return engine->SetMediaKeys(keys);
+          }
+          '@ | Set-Content -Path playready-sdk.cc -Encoding utf8
+            & $clang '--target=thumbv7a-pc-windows-msvc' /nologo /c /Foplayready-sdk.obj playready-sdk.cc
+            if ($LASTEXITCODE -ne 0) { throw 'ARM32 Media Foundation declarations failed to compile' }
+
+            @'
+          #![no_std]
+          pub fn word_increment(word: u32) -> u32 {
+              word.wrapping_add(1)
+          }
+          '@ | Set-Content -Path arm32.rs -Encoding utf8
+            & $rustc --target thumbv7a-pc-windows-msvc --crate-type lib --emit obj -o arm32-rust.obj arm32.rs
+            if ($LASTEXITCODE -ne 0) { throw 'Patched Rust could not compile for ARM32' }
+
+            foreach ($object in @('playready-sdk.obj', 'arm32-rust.obj')) {
+              $headers = & $readobj --file-headers $object | Out-String
+              if ($LASTEXITCODE -ne 0 -or $headers -notmatch 'Machine: IMAGE_FILE_MACHINE_ARMNT') {
+                throw "$object is not a Windows ARM Thumb-2 object"
+              }
+              "Verified $object as IMAGE_FILE_MACHINE_ARMNT"
+            }
+          } finally {
+            Pop-Location
+          }
