@@ -134,6 +134,50 @@ class StagedReadStream final
   std::atomic<bool> delayed_read_{false};
 };
 
+class NativeSourceExtension final
+    : public RuntimeClass<RuntimeClassFlags<ClassicCom>,
+                          IMFMediaEngineExtension, FtmBase> {
+ public:
+  explicit NativeSourceExtension(ComPtr<IMFMediaSource> source)
+      : source_(std::move(source)) {}
+
+  STDMETHODIMP CanPlayType(BOOL, BSTR, MF_MEDIA_ENGINE_CANPLAY* answer) override {
+    *answer = MF_MEDIA_ENGINE_CANPLAY_NOT_SUPPORTED;
+    return S_OK;
+  }
+
+  STDMETHODIMP BeginCreateObject(BSTR, IMFByteStream*, MF_OBJECT_TYPE type,
+                                 IUnknown** cancel_cookie,
+                                 IMFAsyncCallback* callback,
+                                 IUnknown* state) override {
+    if (cancel_cookie)
+      *cancel_cookie = nullptr;
+    if (type != MF_OBJECT_MEDIASOURCE)
+      return MF_E_UNEXPECTED;
+    ComPtr<IMFAsyncResult> result;
+    HRESULT hr = MFCreateAsyncResult(source_.Get(), callback, state, &result);
+    if (FAILED(hr))
+      return hr;
+    hr = result->SetStatus(S_OK);
+    if (FAILED(hr))
+      return hr;
+    return callback->Invoke(result.Get());
+  }
+
+  STDMETHODIMP CancelObjectCreation(IUnknown*) override { return E_NOTIMPL; }
+
+  STDMETHODIMP EndCreateObject(IMFAsyncResult* result,
+                               IUnknown** object) override {
+    const HRESULT hr = result->GetStatus();
+    if (FAILED(hr))
+      return hr;
+    return result->GetObject(object);
+  }
+
+ private:
+  const ComPtr<IMFMediaSource> source_;
+};
+
 HRESULT CheckResult(const char* step, HRESULT result) {
   std::printf("%s returned 0x%08lX\n", step,
               static_cast<unsigned long>(result));
@@ -282,6 +326,85 @@ HRESULT CheckProtectedEnvironment(IMFMediaSource* source) {
   return MFRequireProtectedEnvironment(descriptor.Get());
 }
 
+HRESULT CreateMediaEngine(IMFMediaEngineClassFactory* factory,
+                          EngineNotify* notify,
+                          IMFMediaEngineExtension* extension,
+                          IMFMediaEngine** engine) {
+  ComPtr<IMFAttributes> attributes;
+  HRESULT hr = MFCreateAttributes(&attributes, 4);
+  if (FAILED(hr))
+    return hr;
+  hr = attributes->SetUnknown(MF_MEDIA_ENGINE_CALLBACK, notify);
+  if (FAILED(hr))
+    return hr;
+  hr = attributes->SetUINT32(MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT,
+                             DXGI_FORMAT_B8G8R8A8_UNORM);
+  if (FAILED(hr))
+    return hr;
+  hr = attributes->SetUINT32(MF_MEDIA_ENGINE_CONTENT_PROTECTION_FLAGS,
+                             MF_MEDIA_ENGINE_ENABLE_PROTECTED_CONTENT);
+  if (FAILED(hr))
+    return hr;
+  if (extension) {
+    hr = attributes->SetUnknown(MF_MEDIA_ENGINE_EXTENSION, extension);
+    if (FAILED(hr))
+      return hr;
+  }
+  return CheckResult("Create Media Engine with protected content enabled",
+                     factory->CreateInstance(0, attributes.Get(), engine));
+}
+
+HRESULT WaitForVideoMetadata(IMFMediaEngine* engine, const EngineNotify& notify) {
+  if (WaitForSingleObject(notify.complete(), 15000) != WAIT_OBJECT_0)
+    return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+  if (notify.event() == MF_MEDIA_ENGINE_EVENT_ERROR) {
+    ComPtr<IMFMediaError> error;
+    const HRESULT hr = engine->GetError(&error);
+    if (FAILED(hr))
+      return hr;
+    const HRESULT error_code = error ? error->GetExtendedErrorCode() : E_FAIL;
+    return FAILED(error_code) ? error_code : E_FAIL;
+  }
+  DWORD width = 0;
+  DWORD height = 0;
+  const HRESULT hr = engine->GetNativeVideoSize(&width, &height);
+  if (FAILED(hr))
+    return hr;
+  std::printf("Native MPEG-4 source reported %lux%lu\n", width, height);
+  return width == 64 && height == 64 ? S_OK : E_UNEXPECTED;
+}
+
+HRESULT LoadClearAggregateOnMediaEngine(ComPtr<IMFMediaSource> source) {
+  ComPtr<IMFMediaEngineClassFactory> factory;
+  HRESULT hr = CoCreateInstance(CLSID_MFMediaEngineClassFactory, nullptr,
+                                CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
+  if (FAILED(hr))
+    return hr;
+
+  auto notify = Make<EngineNotify>();
+  auto extension = Make<NativeSourceExtension>(std::move(source));
+  if (!notify || !notify->complete() || !extension)
+    return E_OUTOFMEMORY;
+  ComPtr<IMFMediaEngine> engine;
+  hr = CreateMediaEngine(factory.Get(), notify.Get(), extension.Get(), &engine);
+  if (FAILED(hr))
+    return hr;
+  engine->SetPreload(MF_MEDIA_ENGINE_PRELOAD_AUTOMATIC);
+  BSTR url = SysAllocString(L"MFRendererSrc");
+  if (!url) {
+    engine->Shutdown();
+    return E_OUTOFMEMORY;
+  }
+  hr = engine->SetSource(url);
+  SysFreeString(url);
+  if (SUCCEEDED(hr))
+    hr = WaitForVideoMetadata(engine.Get(), *notify.Get());
+  if (SUCCEEDED(hr) && (!engine->HasVideo() || !engine->HasAudio()))
+    hr = E_UNEXPECTED;
+  engine->Shutdown();
+  return hr;
+}
+
 HRESULT CheckNativeAggregate(const wchar_t* video_path,
                              const wchar_t* audio_path,
                              bool expect_protected) {
@@ -335,6 +458,14 @@ HRESULT CheckNativeAggregate(const wchar_t* video_path,
         if (hr == S_FALSE)
           hr = E_UNEXPECTED;
       }
+    } else {
+      hr = CheckProtectedEnvironment(aggregate.Get());
+      if (hr == S_FALSE) {
+        hr = CheckResult("Load the clear aggregate through the Media Engine extension",
+                         LoadClearAggregateOnMediaEngine(aggregate));
+      } else if (SUCCEEDED(hr)) {
+        hr = E_UNEXPECTED;
+      }
     }
   }
   aggregate->Shutdown();
@@ -371,26 +502,13 @@ HRESULT LoadMediaStream(IMFMediaEngine* engine, const wchar_t* filename,
   if (FAILED(hr))
     return hr;
 
-  if (WaitForSingleObject(notify.complete(), 15000) != WAIT_OBJECT_0)
-    return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
-  if (notify.event() == MF_MEDIA_ENGINE_EVENT_ERROR) {
-    ComPtr<IMFMediaError> error;
-    hr = engine->GetError(&error);
-    if (FAILED(hr))
-      return hr;
-    const HRESULT error_code = error ? error->GetExtendedErrorCode() : E_FAIL;
-    return FAILED(error_code) ? error_code : E_FAIL;
-  }
-  DWORD width = 0;
-  DWORD height = 0;
-  hr = engine->GetNativeVideoSize(&width, &height);
+  hr = WaitForVideoMetadata(engine, notify);
   if (FAILED(hr))
     return hr;
-  std::printf("Native MPEG-4 source reported %lux%lu\n", width, height);
   if (!staged_source->delayed_read())
     return E_UNEXPECTED;
   std::puts("The Media Engine completed a delayed read before parsing metadata.");
-  return width == 64 && height == 64 ? S_OK : E_UNEXPECTED;
+  return S_OK;
 }
 
 HRESULT BindPlayReadyKeys(IMFMediaEngineClassFactory* factory,
@@ -447,25 +565,8 @@ HRESULT OpenByteStream(const wchar_t* filename, const wchar_t* store) {
   auto notify = Make<EngineNotify>();
   if (!notify || !notify->complete())
     return E_OUTOFMEMORY;
-  ComPtr<IMFAttributes> attributes;
-  hr = MFCreateAttributes(&attributes, 3);
-  if (FAILED(hr))
-    return hr;
-  hr = attributes->SetUnknown(MF_MEDIA_ENGINE_CALLBACK, notify.Get());
-  if (FAILED(hr))
-    return hr;
-  hr = attributes->SetUINT32(MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT,
-                             DXGI_FORMAT_B8G8R8A8_UNORM);
-  if (FAILED(hr))
-    return hr;
-  hr = attributes->SetUINT32(MF_MEDIA_ENGINE_CONTENT_PROTECTION_FLAGS,
-                             MF_MEDIA_ENGINE_ENABLE_PROTECTED_CONTENT);
-  if (FAILED(hr))
-    return hr;
-
   ComPtr<IMFMediaEngine> engine;
-  hr = CheckResult("Create Media Engine with protected content enabled",
-                   factory->CreateInstance(0, attributes.Get(), &engine));
+  hr = CreateMediaEngine(factory.Get(), notify.Get(), nullptr, &engine);
   if (FAILED(hr))
     return hr;
 
