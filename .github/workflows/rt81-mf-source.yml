@@ -13,7 +13,12 @@ permissions:
 
 jobs:
   source:
-    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        windows: [windows-2022, windows-2025]
+        architecture: [x64, x86]
+    runs-on: ${{ matrix.windows }}
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
@@ -22,12 +27,14 @@ jobs:
 
       - name: Bind PlayReady keys to a Media Engine with content protection enabled
         shell: pwsh
+        env:
+          TEST_ARCH: ${{ matrix.architecture }}
         run: |
           $ErrorActionPreference = 'Stop'
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
           $vs = & $vswhere -latest -products '*' -property installationPath
           if (-not $vs) { throw 'Visual Studio was not found' }
-          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvarsall.bat'
           $source = Join-Path $env:GITHUB_WORKSPACE 'deps\test-rt81-mf-bytestream.cc'
           $fixture = Join-Path $env:GITHUB_WORKSPACE 'deps\rt81-test.mp4'
           $storeRoot = Join-Path $env:LOCALAPPDATA ('VenetiumCITest-' + [guid]::NewGuid())
@@ -36,7 +43,7 @@ jobs:
           New-Item -ItemType Directory -Path $directoryStore | Out-Null
           $fileStore = Join-Path $storeRoot 'store.hds'
           Set-Location -LiteralPath $env:RUNNER_TEMP
-          $commands = 'call "{0}" 10.0.26100.0 && cl /nologo /W4 /WX /EHsc "{1}" /Fe:rt81-mf-bytestream.exe /link mfplat.lib mfuuid.lib ole32.lib oleaut32.lib' -f $vcvars, $source
+          $commands = 'call "{0}" {1} 10.0.26100.0 && cl /nologo /W4 /WX /EHsc "{2}" /Fe:rt81-mf-bytestream.exe /link mfplat.lib mfuuid.lib ole32.lib oleaut32.lib' -f $vcvars, $env:TEST_ARCH, $source
           & cmd.exe /d /c $commands
           if ($LASTEXITCODE -ne 0) { throw "Probe build failed with exit $LASTEXITCODE" }
           foreach ($store in @($directoryStore, $fileStore)) {

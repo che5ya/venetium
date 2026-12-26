@@ -44,6 +44,14 @@ class EngineNotify final
 HRESULT CheckResult(const char* step, HRESULT result) {
   std::printf("%s returned 0x%08lX\n", step,
               static_cast<unsigned long>(result));
+  if (FAILED(result)) {
+    char description[512] = {};
+    if (FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+                       nullptr, static_cast<DWORD>(result), 0, description,
+                       static_cast<DWORD>(sizeof(description)), nullptr)) {
+      std::printf("%s\n", description);
+    }
+  }
   return result;
 }
 
@@ -166,8 +174,10 @@ HRESULT OpenByteStream(const wchar_t* filename, const wchar_t* store) {
 
   ComPtr<IMFMediaKeys> keys;
   hr = BindPlayReadyKeys(factory.Get(), engine.Get(), store, &keys);
-  if (SUCCEEDED(hr))
-    hr = LoadMediaStream(engine.Get(), filename, *notify.Get());
+  if (SUCCEEDED(hr)) {
+    hr = CheckResult("Read fragmented MP4 from a byte stream",
+                     LoadMediaStream(engine.Get(), filename, *notify.Get()));
+  }
   engine->Shutdown();
   if (keys)
     keys->Shutdown();
@@ -183,7 +193,7 @@ int wmain(int argc, wchar_t** argv) {
     return 1;
   hr = CheckResult("Start Media Foundation", MFStartup(MF_VERSION));
   if (SUCCEEDED(hr)) {
-    hr = CheckResult("Read fragmented MP4 from a byte stream", OpenByteStream(argv[1], argv[2]));
+    hr = OpenByteStream(argv[1], argv[2]);
     MFShutdown();
   }
   CoUninitialize();
