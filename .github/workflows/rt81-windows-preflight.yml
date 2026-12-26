@@ -13,15 +13,24 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 20
     steps:
-      - name: Verify patched LLVM and Rust can emit ARM32 objects
+      - name: Verify the ARM32 compiler, SDK and linker
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $drive = [System.IO.DriveInfo]::new([System.IO.Path]::GetPathRoot($env:RUNNER_TEMP))
           "Runner CPU count: $env:NUMBER_OF_PROCESSORS"
           "Runner temporary drive free: $([math]::Round($drive.AvailableFreeSpace / 1GB, 1)) GiB"
-          $sdkIncludes = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\Include'
-          Get-ChildItem -Path $sdkIncludes -Directory | ForEach-Object { "Windows SDK headers: $($_.Name)" }
+          $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10'
+          Get-ChildItem -Path (Join-Path $sdk 'Include') -Directory | ForEach-Object { "Windows SDK headers: $($_.Name)" }
+          $mfplat = Join-Path $sdk 'Lib\10.0.19041.0\um\arm\mfplat.lib'
+          if (-not (Test-Path -LiteralPath $mfplat)) { throw 'Windows SDK 10.0.19041 ARM32 mfplat.lib is missing' }
+
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -property installationPath
+          if (-not $vs) { throw 'Visual Studio is missing' }
+          $atl = Get-ChildItem -Path (Join-Path $vs 'VC\Tools\MSVC\*\atlmfc\lib\arm\atls.lib') -ErrorAction SilentlyContinue
+          if ($atl) { 'ARM32 ATL static library is available' }
+          else { Write-Warning 'ARM32 ATL static library is missing' }
 
           $tools = Join-Path $env:RUNNER_TEMP 'venetium-rt24'
           New-Item -ItemType Directory -Path $tools | Out-Null
@@ -43,6 +52,7 @@ jobs:
           }
 
           $clang = Join-Path $tools "$llvm\bin\clang-cl.exe"
+          $link = Join-Path $tools "$llvm\bin\lld-link.exe"
           $readobj = Join-Path $tools "$llvm\bin\llvm-readobj.exe"
           $rustc = Join-Path $tools "$rust\bin\rustc.exe"
           & $clang --version
@@ -54,7 +64,12 @@ jobs:
           try {
             @'
           #include <windows.h>
+          #include <mfapi.h>
           #include <mfmediaengine.h>
+
+          extern "C" __declspec(dllexport) HRESULT StartMediaFoundation() {
+            return MFStartup(MF_VERSION);
+          }
 
           HRESULT CreateLegacyKeys(IMFMediaEngineClassFactoryEx* factory,
                                    BSTR key_system,
@@ -86,6 +101,15 @@ jobs:
               }
               "Verified $object as IMAGE_FILE_MACHINE_ARMNT"
             }
+
+            & $link /dll /noentry /nodefaultlib /machine:arm /subsystem:windows,6.02 /out:playready-sdk.dll playready-sdk.obj arm32-rust.obj $mfplat
+            if ($LASTEXITCODE -ne 0) { throw 'ARM32 Media Foundation SDK link failed' }
+            $dllHeaders = & $readobj --file-headers --coff-imports playready-sdk.dll | Out-String
+            if ($LASTEXITCODE -ne 0 -or $dllHeaders -notmatch 'Machine: IMAGE_FILE_MACHINE_ARMNT' -or
+                $dllHeaders -notmatch 'Symbol: MFStartup\b') {
+              throw 'Linked DLL did not have the expected ARM32 machine and Media Foundation import'
+            }
+            'Verified ARM32 Media Foundation DLL and MFStartup import'
           } finally {
             Pop-Location
           }
