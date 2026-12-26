@@ -51,6 +51,11 @@ jobs:
           Invoke-Native { git -C $depot checkout --detach FETCH_HEAD }
           $env:Path = "$depot;$env:Path"
           $depot >> $env:GITHUB_PATH
+          # Bootstrap the pinned tools without running their automatic Git update.
+          Invoke-Native { & "$depot\bootstrap\win_tools.bat" }
+          if (-not (Test-Path -LiteralPath "$depot\python3_bin_reldir.txt")) {
+            throw 'depot_tools Windows bootstrap did not install its Python launcher'
+          }
 
           $remote = 'https://github.com/chromium/chromium.git'
           Invoke-Native { git -C $src init }
