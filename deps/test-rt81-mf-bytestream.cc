@@ -211,6 +211,112 @@ HRESULT CreateMemoryStream(const wchar_t* filename, IStream** result) {
   return memory.CopyTo(result);
 }
 
+HRESULT ResolveMp4Source(IMFSourceResolver* resolver,
+                         const wchar_t* name,
+                         const wchar_t* path,
+                         IMFMediaSource** result) {
+  ComPtr<IStream> memory;
+  HRESULT hr = CreateMemoryStream(path, &memory);
+  if (FAILED(hr))
+    return hr;
+
+  ComPtr<IMFByteStream> byte_stream;
+  hr = MFCreateMFByteStreamOnStream(memory.Get(), &byte_stream);
+  if (FAILED(hr))
+    return hr;
+
+  MF_OBJECT_TYPE type = MF_OBJECT_INVALID;
+  ComPtr<IUnknown> object;
+  hr = CheckResult("Resolve an in-memory MP4 source",
+                   resolver->CreateObjectFromByteStream(
+                       byte_stream.Get(), name, MF_RESOLUTION_MEDIASOURCE,
+                       nullptr, &type, &object));
+  if (FAILED(hr))
+    return hr;
+  if (type != MF_OBJECT_MEDIASOURCE || !object)
+    return E_UNEXPECTED;
+  return object->QueryInterface(IID_PPV_ARGS(result));
+}
+
+HRESULT CheckAudioVideoTracks(IMFMediaSource* source) {
+  ComPtr<IMFPresentationDescriptor> descriptor;
+  HRESULT hr = source->CreatePresentationDescriptor(&descriptor);
+  if (FAILED(hr))
+    return hr;
+  DWORD count = 0;
+  hr = descriptor->GetStreamDescriptorCount(&count);
+  if (FAILED(hr))
+    return hr;
+
+  DWORD audio = 0;
+  DWORD video = 0;
+  for (DWORD index = 0; index < count; ++index) {
+    BOOL selected = FALSE;
+    ComPtr<IMFStreamDescriptor> stream;
+    hr = descriptor->GetStreamDescriptorByIndex(index, &selected, &stream);
+    if (FAILED(hr))
+      return hr;
+    ComPtr<IMFMediaTypeHandler> handler;
+    hr = stream->GetMediaTypeHandler(&handler);
+    if (FAILED(hr))
+      return hr;
+    GUID major_type{};
+    hr = handler->GetMajorType(&major_type);
+    if (FAILED(hr))
+      return hr;
+    if (major_type == MFMediaType_Audio)
+      ++audio;
+    if (major_type == MFMediaType_Video)
+      ++video;
+  }
+  std::printf("Native aggregate exposes %lu audio and %lu video streams.\n",
+              audio, video);
+  return count == 2 && audio == 1 && video == 1 ? S_OK : E_UNEXPECTED;
+}
+
+HRESULT CheckNativeAggregate(const wchar_t* video_path,
+                             const wchar_t* audio_path) {
+  ComPtr<IMFSourceResolver> resolver;
+  HRESULT hr = MFCreateSourceResolver(&resolver);
+  if (FAILED(hr))
+    return hr;
+  ComPtr<IMFMediaSource> video;
+  hr = ResolveMp4Source(resolver.Get(), L"rt81-test.mp4", video_path, &video);
+  if (FAILED(hr))
+    return hr;
+  ComPtr<IMFMediaSource> audio;
+  hr = ResolveMp4Source(resolver.Get(), L"rt81-test-audio.mp4", audio_path,
+                        &audio);
+  if (FAILED(hr))
+    return hr;
+
+  ComPtr<IMFCollection> collection;
+  hr = MFCreateCollection(&collection);
+  if (FAILED(hr))
+    return hr;
+  hr = collection->AddElement(video.Get());
+  if (FAILED(hr))
+    return hr;
+  hr = collection->AddElement(audio.Get());
+  if (FAILED(hr))
+    return hr;
+  ComPtr<IMFMediaSource> aggregate;
+  hr = CheckResult("Create a native aggregate source",
+                   MFCreateAggregateSource(collection.Get(), &aggregate));
+  if (FAILED(hr))
+    return hr;
+
+  hr = CheckResult("Inspect the combined audio and video tracks",
+                   CheckAudioVideoTracks(aggregate.Get()));
+  if (SUCCEEDED(hr)) {
+    ComPtr<IMFTrustedInput> trusted_input;
+    CheckResult("Query the clear aggregate for IMFTrustedInput",
+                aggregate.As(&trusted_input));
+  }
+  aggregate->Shutdown();
+  return hr;
+}
+
 HRESULT LoadMediaStream(IMFMediaEngine* engine, const wchar_t* filename,
                         const EngineNotify& notify) {
   ComPtr<IStream> source;
@@ -353,7 +459,9 @@ HRESULT OpenByteStream(const wchar_t* filename, const wchar_t* store) {
 }
 
 int wmain(int argc, wchar_t** argv) {
-  if (argc != 2 && argc != 3)
+  const bool aggregate = argc == 4 &&
+                         std::wcscmp(argv[1], L"--aggregate-sources") == 0;
+  if (argc != 2 && argc != 3 && !aggregate)
     return 2;
   HRESULT hr = CheckResult("Initialize COM",
                            CoInitializeEx(nullptr, COINIT_MULTITHREADED));
@@ -361,7 +469,9 @@ int wmain(int argc, wchar_t** argv) {
     return 1;
   hr = CheckResult("Start Media Foundation", MFStartup(MF_VERSION));
   if (SUCCEEDED(hr)) {
-    if (argc == 2 && std::wcscmp(argv[1], L"--key-factories") == 0) {
+    if (aggregate) {
+      hr = CheckNativeAggregate(argv[2], argv[3]);
+    } else if (argc == 2 && std::wcscmp(argv[1], L"--key-factories") == 0) {
       hr = ProbeKeyFactories();
     } else {
       hr = OpenByteStream(argv[1], argc == 3 ? argv[2] : nullptr);

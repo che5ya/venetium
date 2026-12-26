@@ -7,6 +7,7 @@ on:
       - .github/workflows/rt81-mf-source.yml
       - deps/test-rt81-mf-bytestream.cc
       - deps/rt81-test.mp4
+      - deps/rt81-test-audio.mp4
 
 permissions:
   contents: read
@@ -31,15 +32,17 @@ jobs:
           $source = Join-Path $env:GITHUB_WORKSPACE 'deps\test-rt81-mf-bytestream.cc'
           $fixture = Join-Path $env:GITHUB_WORKSPACE 'deps\rt81-test.mp4'
           Set-Location -LiteralPath $env:RUNNER_TEMP
-          $commands = 'call "{0}" 10.0.26100.0 && cl /nologo /std:c++20 /W4 /WX /EHsc "{1}" /Fe:rt81-mf-bytestream.exe /link mfplat.lib mfuuid.lib ole32.lib oleaut32.lib shlwapi.lib' -f $vcvars, $source
+          $commands = 'call "{0}" 10.0.26100.0 && cl /nologo /std:c++20 /W4 /WX /EHsc "{1}" /Fe:rt81-mf-bytestream.exe /link mfplat.lib mf.lib mfuuid.lib ole32.lib oleaut32.lib shlwapi.lib' -f $vcvars, $source
           & cmd.exe /d /c $commands
           if ($LASTEXITCODE -ne 0) { throw "Probe build failed with exit $LASTEXITCODE" }
           & ./rt81-mf-bytestream.exe $fixture
           if ($LASTEXITCODE -ne 0) { throw "Memory byte stream check failed with exit $LASTEXITCODE" }
 
-      - name: Compare legacy key initialization with the modern PlayReady factory
+      - name: Check native aggregation of separate fragmented audio and video MP4s
         shell: pwsh
         run: |
           Set-Location -LiteralPath $env:RUNNER_TEMP
-          & ./rt81-mf-bytestream.exe '--key-factories'
-          if ($LASTEXITCODE -ne 0) { throw "Legacy PlayReady initialization failed with exit $LASTEXITCODE" }
+          $video = Join-Path $env:GITHUB_WORKSPACE 'deps\rt81-test.mp4'
+          $audio = Join-Path $env:GITHUB_WORKSPACE 'deps\rt81-test-audio.mp4'
+          & ./rt81-mf-bytestream.exe '--aggregate-sources' $video $audio
+          if ($LASTEXITCODE -ne 0) { throw "Native aggregate check failed with exit $LASTEXITCODE" }
