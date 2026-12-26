@@ -1,0 +1,74 @@
+name: RT 8.1 Windows bindgen
+
+on:
+  push:
+    branches: [codex/rt81-bindgen]
+    paths: [.github/workflows/rt81-bindgen.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  bindgen:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - name: Build Chromium's pinned bindgen against patched libclang
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Invoke-Native([scriptblock] $Command) {
+            & $Command
+            if ($LASTEXITCODE -ne 0) { throw "Exit ${LASTEXITCODE}: $Command" }
+          }
+
+          $root = Join-Path $env:RUNNER_TEMP 'venetium-bindgen'
+          $source = Join-Path $root 'source'
+          New-Item -ItemType Directory -Path $source | Out-Null
+          $release = 'https://github.com/hamed7ir/llvm-rt1/releases/download/rt2.4-23.1.1'
+          $llvm = 'rt2.4-23.1.1-rt2.4-arm32-win'
+          $rust = 'rustc-rt2.4-1.100.0-nightly-win64'
+          $sha256 = @{
+            $llvm = '842b017095eb7790d1674a7870b02ee68799ae27e4b99bd4cf6f22c7f9d8f437'
+            $rust = '10a1a4d85ffc560af85f0e550b1023ea92f7b806163a1c3ca2adae1837e7a515'
+          }
+          foreach ($name in @($llvm, $rust)) {
+            $archive = Join-Path $root "$name.tar.gz"
+            Invoke-WebRequest -Uri "$release/$name.tar.gz" -OutFile $archive
+            if ((Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash -ne $sha256[$name]) {
+              throw "Unexpected SHA-256 for $name"
+            }
+            Invoke-Native { tar -xf $archive -C $root }
+          }
+
+          $rev = 'd874de8d646d9b8a3e7ba2db2bcd52f2fba8f1f5'
+          Invoke-Native { git -C $source init --quiet }
+          Invoke-Native { git -C $source fetch --quiet --depth=1 https://github.com/rust-lang/rust-bindgen.git $rev }
+          Invoke-Native { git -C $source checkout --quiet --detach FETCH_HEAD }
+          $env:RUSTC = Join-Path $root "$rust\bin\rustc.exe"
+          $env:LIBCLANG_PATH = Join-Path $root "$llvm\bin"
+          Set-Location $source
+          Invoke-Native { cargo build --release --locked --package bindgen-cli --target x86_64-pc-windows-msvc }
+
+          $bundle = Join-Path $root 'bundle'
+          $bin = Join-Path $bundle 'bin'
+          New-Item -ItemType Directory -Path $bin | Out-Null
+          Copy-Item 'target\x86_64-pc-windows-msvc\release\bindgen.exe' $bin
+          Copy-Item (Join-Path $env:LIBCLANG_PATH 'libclang.dll') $bin
+          Copy-Item (Join-Path $root "$llvm\LICENSE.TXT") (Join-Path $bundle 'LICENSE-LLVM.txt')
+          Copy-Item (Join-Path $source 'LICENSE') (Join-Path $bundle 'LICENSE-bindgen.txt')
+          $bindgen = Join-Path $bin 'bindgen.exe'
+          $env:LIBCLANG_PATH = $bin
+          'typedef struct { void* pointer; unsigned long value; } Arm32Layout;' | Set-Content -LiteralPath arm32-layout.h
+          Invoke-Native { & $bindgen arm32-layout.h --formatter none --output arm32-layout.rs -- --target=thumbv7a-pc-windows-msvc }
+          Invoke-Native { & $env:RUSTC --target thumbv7a-pc-windows-msvc --crate-name arm32_layout --crate-type lib --emit obj arm32-layout.rs }
+          if (-not (Select-String -Quiet -SimpleMatch 'pub struct Arm32Layout' arm32-layout.rs)) {
+            throw 'The required ARM32 binding was not generated'
+          }
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rt81-windows-bindgen
+          path: ${{ runner.temp }}/venetium-bindgen/bundle
+          if-no-files-found: error
+          retention-days: 3
