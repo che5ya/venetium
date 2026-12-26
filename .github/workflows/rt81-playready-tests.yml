@@ -115,6 +115,7 @@ jobs:
           $results = (Get-Content -LiteralPath $summary -Raw | ConvertFrom-Json -AsHashtable).per_iteration_data[0]
           foreach ($name in @(
             'RejectsMissingLicenseRequest',
+            'AcquiredKeyNeedsNoLicenseMessage',
             'UpdateWaitsForKeyAdded',
             'RejectsUpdateOnKeyError',
             'CloseRejectsPendingUpdate'
