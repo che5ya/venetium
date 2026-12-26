@@ -344,7 +344,7 @@ index c9dd424..f9de7c0 100644
    static bool s_first_initialize_reported = false;
    if (!s_first_initialize_reported) {
 diff --git a/media/cdm/win/media_foundation_cdm_session.cc b/media/cdm/win/media_foundation_cdm_session.cc
-index be12c1c..a59b1eb 100644
+index be12c1c..76ccb45 100644
 --- a/media/cdm/win/media_foundation_cdm_session.cc
 +++ b/media/cdm/win/media_foundation_cdm_session.cc
 @@ -4,14 +4,18 @@
@@ -607,7 +607,7 @@ index be12c1c..a59b1eb 100644
    // ScopedCoMem<MFMediaKeyStatus> only releases memory for |key_statuses|. We
    // need to manually release memory for |pbKeyId| here.
    for (UINT i = 0; i < count; ++i) {
-@@ -291,20 +451,69 @@ void MediaFoundationCdmSession::OnSessionKeysChange() {
+@@ -291,27 +451,81 @@ void MediaFoundationCdmSession::OnSessionKeysChange() {
      if (key_status.pbKeyId)
        CoTaskMemFree(key_status.pbKeyId);
    }
@@ -680,6 +680,19 @@ index be12c1c..a59b1eb 100644
    if (session_id_str.empty()) {
      bool success = std::move(session_id_cb_).Run("");
      CHECK(!success) << "Empty session ID should not be accepted";
+     return false;
+   }
+ 
+-  bool success = std::move(session_id_cb_).Run(session_id_str);
++  // Completing the promise can close or destroy this session.
++  auto weak_this = weak_factory_.GetWeakPtr();
++  const bool success = std::move(session_id_cb_).Run(session_id_str);
++  if (!weak_this) {
++    return false;
++  }
+   if (!success) {
+     DLOG(ERROR) << "Session ID " << session_id_str << " rejected";
+     return false;
 diff --git a/media/cdm/win/media_foundation_cdm_session.h b/media/cdm/win/media_foundation_cdm_session.h
 index f25daac..86afda2 100644
 --- a/media/cdm/win/media_foundation_cdm_session.h
@@ -759,7 +772,7 @@ index f25daac..86afda2 100644
    SessionIdCB session_id_cb_;
  
 diff --git a/media/cdm/win/media_foundation_cdm_session_unittest.cc b/media/cdm/win/media_foundation_cdm_session_unittest.cc
-index 2c8745d..1daa444 100644
+index 2c8745d..452f465 100644
 --- a/media/cdm/win/media_foundation_cdm_session_unittest.cc
 +++ b/media/cdm/win/media_foundation_cdm_session_unittest.cc
 @@ -6,9 +6,13 @@
@@ -827,7 +840,7 @@ index 2c8745d..1daa444 100644
          mf_cdm_session_(MakeComPtr<MockMFCdmSession>()),
          cdm_session_(
              kTestUmaPrefix,
-@@ -111,6 +148,110 @@ class MediaFoundationCdmSessionTest : public testing::Test {
+@@ -111,6 +148,127 @@ class MediaFoundationCdmSessionTest : public testing::Test {
    ComPtr<IMFContentDecryptionModuleSessionCallbacks> mf_cdm_session_callbacks_;
  };
  
@@ -894,6 +907,23 @@ index 2c8745d..1daa444 100644
 +  ExpectSessionId();
 +  notify_->KeyAdded();
 +  task_environment_.FastForwardBy(base::Seconds(30));
++}
++
++TEST_F(MediaFoundationLegacyCdmSessionTest,
++       CloseDuringSessionIdSuppressesLicenseRequest) {
++  ASSERT_NO_FATAL_FAILURE(StartLegacySession(/*send_license_request=*/false));
++  base::win::ScopedBstr session_id(L"legacy-session");
++  COM_EXPECT_CALL(session_, get_SessionId(_))
++      .WillOnce(DoAll(SetArgPointee<0>(session_id.Release()), Return(S_OK)));
++  EXPECT_CALL(session_id_cb_, Run("legacy-session"))
++      .WillOnce([this](const std::string&) {
++        EXPECT_SUCCESS(cdm_session_.Close());
++        return true;
++      });
++  EXPECT_CALL(cdm_client_, OnSessionMessage(_, _, _)).Times(0);
++
++  SendLicenseMessage();
++  task_environment_.RunUntilIdle();
 +}
 +
 +TEST_F(MediaFoundationLegacyCdmSessionTest, UpdateWaitsForKeyAdded) {

@@ -121,6 +121,7 @@ jobs:
           foreach ($name in @(
             'RejectsMissingLicenseRequest',
             'AcquiredKeyNeedsNoLicenseMessage',
+            'CloseDuringSessionIdSuppressesLicenseRequest',
             'UpdateWaitsForKeyAdded',
             'RejectsUpdateOnKeyError',
             'CloseRejectsPendingUpdate'
