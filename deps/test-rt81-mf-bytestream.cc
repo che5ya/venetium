@@ -4,10 +4,15 @@
 #include <mferror.h>
 #include <mfidl.h>
 #include <mfmediaengine.h>
+#include <shlwapi.h>
 #include <wrl.h>
 
 #include <atomic>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <vector>
 
 using Microsoft::WRL::ClassicCom;
 using Microsoft::WRL::ComPtr;
@@ -55,11 +60,32 @@ HRESULT CheckResult(const char* step, HRESULT result) {
   return result;
 }
 
+HRESULT CreateMemoryByteStream(const wchar_t* filename,
+                               IMFByteStream** result) {
+  std::ifstream file(std::filesystem::path(filename),
+                     std::ios::binary | std::ios::ate);
+  if (!file)
+    return HRESULT_FROM_WIN32(ERROR_OPEN_FAILED);
+  const std::streamoff size = file.tellg();
+  if (size <= 0 ||
+      size > static_cast<std::streamoff>((std::numeric_limits<UINT>::max)()))
+    return E_INVALIDARG;
+  std::vector<BYTE> contents(static_cast<size_t>(size));
+  if (!file.seekg(0).read(reinterpret_cast<char*>(contents.data()), size))
+    return HRESULT_FROM_WIN32(ERROR_READ_FAULT);
+
+  ComPtr<IStream> memory;
+  memory.Attach(SHCreateMemStream(contents.data(),
+                                  static_cast<UINT>(contents.size())));
+  if (!memory)
+    return E_OUTOFMEMORY;
+  return MFCreateMFByteStreamOnStream(memory.Get(), result);
+}
+
 HRESULT LoadMediaStream(IMFMediaEngine* engine, const wchar_t* filename,
                         const EngineNotify& notify) {
   ComPtr<IMFByteStream> stream;
-  HRESULT hr = MFCreateFile(MF_ACCESSMODE_READ, MF_OPENMODE_FAIL_IF_NOT_EXIST,
-                            MF_FILEFLAGS_NONE, filename, &stream);
+  HRESULT hr = CreateMemoryByteStream(filename, &stream);
   if (FAILED(hr))
     return hr;
 
@@ -173,9 +199,10 @@ HRESULT OpenByteStream(const wchar_t* filename, const wchar_t* store) {
     return hr;
 
   ComPtr<IMFMediaKeys> keys;
-  hr = BindPlayReadyKeys(factory.Get(), engine.Get(), store, &keys);
+  if (store)
+    hr = BindPlayReadyKeys(factory.Get(), engine.Get(), store, &keys);
   if (SUCCEEDED(hr)) {
-    hr = CheckResult("Read fragmented MP4 from a byte stream",
+    hr = CheckResult("Read fragmented MP4 from a memory byte stream",
                      LoadMediaStream(engine.Get(), filename, *notify.Get()));
   }
   engine->Shutdown();
@@ -185,7 +212,7 @@ HRESULT OpenByteStream(const wchar_t* filename, const wchar_t* store) {
 }
 
 int wmain(int argc, wchar_t** argv) {
-  if (argc != 3)
+  if (argc != 2 && argc != 3)
     return 2;
   HRESULT hr = CheckResult("Initialize COM",
                            CoInitializeEx(nullptr, COINIT_MULTITHREADED));
@@ -193,7 +220,7 @@ int wmain(int argc, wchar_t** argv) {
     return 1;
   hr = CheckResult("Start Media Foundation", MFStartup(MF_VERSION));
   if (SUCCEEDED(hr)) {
-    hr = OpenByteStream(argv[1], argv[2]);
+    hr = OpenByteStream(argv[1], argc == 3 ? argv[2] : nullptr);
     MFShutdown();
   }
   CoUninitialize();
