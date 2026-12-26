@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 jobs:
-  session-tests:
+  build-session-tests:
     runs-on: windows-2022
     timeout-minutes: 345
     env:
@@ -24,6 +24,16 @@ jobs:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           persist-credentials: false
+
+      - name: Verify that Windows child processes can run at normal priority
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $process = Get-Process -Id $PID
+          $process.PriorityClass = 'BelowNormal'
+          $process.PriorityClass = 'Normal'
+          & (Join-Path $PSHOME 'pwsh.exe') -NoProfile -Command 'if ((Get-Process -Id $PID).PriorityClass -ne ''Normal'') { exit 1 }'
+          if ($LASTEXITCODE -ne 0) { throw 'The Windows child process did not start at normal priority' }
 
       - name: Synchronize pinned Chromium and Windows build tools
         shell: pwsh
@@ -70,7 +80,7 @@ jobs:
             throw 'Unexpected synchronized Chromium commit'
           }
 
-      - name: Build and run the patched session tests
+      - name: Build the patched session tests
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -114,9 +124,43 @@ jobs:
           '@ | Set-Content -LiteralPath "$out/args.gn" -Encoding utf8
           Invoke-Native { gn gen $out }
           Invoke-Native { autoninja -C $out rt81_playready_session_tests }
-          $testExe = "$out/rt81_playready_session_tests.exe"
+
+      - name: Preserve the test executable and runtime dependencies for reruns
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rt81-windows-session-test-runtime
+          path: |
+            ${{ runner.temp }}/c/src/out/rt81_session_tests/rt81_playready_session_tests.exe
+            ${{ runner.temp }}/c/src/out/rt81_session_tests/*.dll
+            ${{ runner.temp }}/c/src/out/rt81_session_tests/icudtl.dat
+          if-no-files-found: error
+          retention-days: 3
+
+  session-tests:
+    needs: build-session-tests
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - name: Download the Windows session test runtime
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: rt81-windows-session-test-runtime
+          path: rt81-session-tests
+
+      - name: Run the six regression cases at normal priority
+        shell: pwsh
+        working-directory: rt81-session-tests
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Chromium checks process priority when its test suite initializes.
+          # Start the launcher at normal priority so its children inherit it.
+          $process = Get-Process -Id $PID
+          $process.PriorityClass = 'Normal'
+          $process.Refresh()
+          if ($process.PriorityClass -ne 'Normal') { throw 'Could not set normal priority for the Windows test launcher' }
           $summary = Join-Path $env:RUNNER_TEMP 'rt81-playready-test-summary.json'
-          Invoke-Native { & $testExe '--gtest_filter=MediaFoundationLegacyCdmSessionTest.*' "--test-launcher-summary-output=$summary" }
+          & ./rt81_playready_session_tests.exe '--gtest_filter=MediaFoundationLegacyCdmSessionTest.*' "--test-launcher-summary-output=$summary"
+          if ($LASTEXITCODE -ne 0) { throw "Windows session tests failed with exit $LASTEXITCODE" }
           $results = (Get-Content -LiteralPath $summary -Raw | ConvertFrom-Json -AsHashtable).per_iteration_data[0]
           foreach ($name in @(
             'RejectsMissingLicenseRequest',
