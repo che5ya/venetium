@@ -1,4 +1,4 @@
-name: Verify the Media Foundation fragmented MP4 source
+name: Verify legacy PlayReady binding on Windows
 
 on:
   push:
@@ -20,7 +20,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Open a fragmented MP4 byte stream in the Media Engine
+      - name: Bind PlayReady keys to a Media Engine with content protection enabled
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -30,7 +30,9 @@ jobs:
           $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
           $source = Join-Path $env:GITHUB_WORKSPACE 'deps\test-rt81-mf-bytestream.cc'
           $fixture = Join-Path $env:GITHUB_WORKSPACE 'deps\rt81-test.mp4'
+          $store = Join-Path $env:RUNNER_TEMP 'rt81-playready-store'
+          New-Item -ItemType Directory -Path $store | Out-Null
           Set-Location -LiteralPath $env:RUNNER_TEMP
-          $commands = 'call "{0}" 10.0.26100.0 && cl /nologo /W4 /WX /EHsc "{1}" /Fe:rt81-mf-bytestream.exe /link mfplat.lib mfuuid.lib ole32.lib oleaut32.lib && rt81-mf-bytestream.exe "{2}"' -f $vcvars, $source, $fixture
+          $commands = 'call "{0}" 10.0.26100.0 && cl /nologo /W4 /WX /EHsc "{1}" /Fe:rt81-mf-bytestream.exe /link mfplat.lib mfuuid.lib ole32.lib oleaut32.lib && rt81-mf-bytestream.exe "{2}" "{3}"' -f $vcvars, $source, $fixture, $store
           & cmd.exe /d /c $commands
           if ($LASTEXITCODE -ne 0) { throw "Native source check failed with exit $LASTEXITCODE" }

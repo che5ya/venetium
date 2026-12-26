@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <dxgiformat.h>
 #include <mfapi.h>
+#include <mferror.h>
 #include <mfidl.h>
 #include <mfmediaengine.h>
 #include <wrl.h>
@@ -87,7 +88,51 @@ HRESULT LoadMediaStream(IMFMediaEngine* engine, const wchar_t* filename,
   return width == 64 && height == 64 ? S_OK : E_UNEXPECTED;
 }
 
-HRESULT OpenByteStream(const wchar_t* filename) {
+HRESULT BindPlayReadyKeys(IMFMediaEngineClassFactory* factory,
+                            IMFMediaEngine* engine, const wchar_t* store,
+                            IMFMediaKeys** media_keys) {
+  ComPtr<IMFMediaEngineClassFactoryEx> legacy_factory;
+  HRESULT hr = CheckResult("Query legacy Media Engine factory",
+                           factory->QueryInterface(IID_PPV_ARGS(&legacy_factory)));
+  if (FAILED(hr))
+    return hr;
+
+  BSTR key_system = SysAllocString(L"com.microsoft.playready");
+  BSTR mime = SysAllocString(L"video/mp4");
+  BSTR path = SysAllocString(store);
+  if (!key_system || !mime || !path) {
+    SysFreeString(path);
+    SysFreeString(mime);
+    SysFreeString(key_system);
+    return E_OUTOFMEMORY;
+  }
+
+  BOOL supported = FALSE;
+  hr = CheckResult("Check legacy PlayReady for MP4",
+                   legacy_factory->IsTypeSupported(mime, key_system, &supported));
+  if (SUCCEEDED(hr) && supported) {
+    hr = CheckResult("Create legacy PlayReady keys",
+                     legacy_factory->CreateMediaKeys(key_system, path, media_keys));
+  } else if (SUCCEEDED(hr)) {
+    hr = CheckResult("Legacy PlayReady is unavailable on this host",
+                     MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+  }
+  SysFreeString(path);
+  SysFreeString(mime);
+  SysFreeString(key_system);
+  if (FAILED(hr))
+    return hr;
+
+  ComPtr<IMFMediaEngineEME> eme;
+  hr = CheckResult("Query Media Engine EME interface",
+                   engine->QueryInterface(IID_PPV_ARGS(&eme)));
+  if (FAILED(hr))
+    return hr;
+  return CheckResult("Bind the PlayReady keys to the protected Media Engine",
+                     eme->SetMediaKeys(*media_keys));
+}
+
+HRESULT OpenByteStream(const wchar_t* filename, const wchar_t* store) {
   ComPtr<IMFMediaEngineClassFactory> factory;
   HRESULT hr = CoCreateInstance(CLSID_MFMediaEngineClassFactory, nullptr,
                                 CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
@@ -119,13 +164,18 @@ HRESULT OpenByteStream(const wchar_t* filename) {
   if (FAILED(hr))
     return hr;
 
-  hr = LoadMediaStream(engine.Get(), filename, *notify.Get());
+  ComPtr<IMFMediaKeys> keys;
+  hr = BindPlayReadyKeys(factory.Get(), engine.Get(), store, &keys);
+  if (SUCCEEDED(hr))
+    hr = LoadMediaStream(engine.Get(), filename, *notify.Get());
   engine->Shutdown();
+  if (keys)
+    keys->Shutdown();
   return hr;
 }
 
 int wmain(int argc, wchar_t** argv) {
-  if (argc != 2)
+  if (argc != 3)
     return 2;
   HRESULT hr = CheckResult("Initialize COM",
                            CoInitializeEx(nullptr, COINIT_MULTITHREADED));
@@ -133,7 +183,7 @@ int wmain(int argc, wchar_t** argv) {
     return 1;
   hr = CheckResult("Start Media Foundation", MFStartup(MF_VERSION));
   if (SUCCEEDED(hr)) {
-    hr = CheckResult("Read fragmented MP4 from a byte stream", OpenByteStream(argv[1]));
+    hr = CheckResult("Read fragmented MP4 from a byte stream", OpenByteStream(argv[1], argv[2]));
     MFShutdown();
   }
   CoUninitialize();
