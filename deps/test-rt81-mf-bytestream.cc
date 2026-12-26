@@ -8,14 +8,19 @@
 #include <wrl.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <mutex>
+#include <thread>
+#include <utility>
 #include <vector>
 
 using Microsoft::WRL::ClassicCom;
 using Microsoft::WRL::ComPtr;
+using Microsoft::WRL::FtmBase;
 using Microsoft::WRL::Make;
 using Microsoft::WRL::RuntimeClass;
 using Microsoft::WRL::RuntimeClassFlags;
@@ -46,6 +51,87 @@ class EngineNotify final
   std::atomic<DWORD> event_{0};
 };
 
+// Expose the fixture's first bytes immediately and delay the rest until the
+// reader actually asks for them. The declared length remains fixed.
+class StagedReadStream final
+    : public RuntimeClass<RuntimeClassFlags<ClassicCom>, IStream, FtmBase> {
+ public:
+  explicit StagedReadStream(ComPtr<IStream> source)
+      : source_(std::move(source)),
+        read_pending_(CreateEventW(nullptr, TRUE, FALSE, nullptr)),
+        data_ready_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+
+  ~StagedReadStream() override {
+    if (read_pending_)
+      CloseHandle(read_pending_);
+    if (data_ready_)
+      CloseHandle(data_ready_);
+  }
+
+  bool valid() const { return read_pending_ && data_ready_; }
+  bool delayed_read() const { return delayed_read_.load(); }
+
+  void ReleaseRemainingData() {
+    if (WaitForSingleObject(read_pending_, 5000) == WAIT_OBJECT_0)
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    SetEvent(data_ready_);
+  }
+
+  STDMETHODIMP Read(void* data, ULONG count, ULONG* bytes_read) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ULARGE_INTEGER offset{};
+    const HRESULT hr = source_->Seek({}, STREAM_SEEK_CUR, &offset);
+    if (FAILED(hr))
+      return hr;
+    constexpr ULONGLONG kInitialBytes = 32;
+    if (count > 0 && (offset.QuadPart >= kInitialBytes ||
+                      count > kInitialBytes - offset.QuadPart) &&
+        WaitForSingleObject(data_ready_, 0) == WAIT_TIMEOUT) {
+      delayed_read_.store(true);
+      SetEvent(read_pending_);
+      if (WaitForSingleObject(data_ready_, 6000) != WAIT_OBJECT_0)
+        return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+    }
+    return source_->Read(data, count, bytes_read);
+  }
+
+  STDMETHODIMP Seek(LARGE_INTEGER offset, DWORD origin,
+                    ULARGE_INTEGER* position) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return source_->Seek(offset, origin, position);
+  }
+
+  STDMETHODIMP Stat(STATSTG* stat, DWORD flags) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return source_->Stat(stat, flags);
+  }
+
+  STDMETHODIMP Write(const void*, ULONG, ULONG*) override {
+    return STG_E_ACCESSDENIED;
+  }
+  STDMETHODIMP SetSize(ULARGE_INTEGER) override { return STG_E_ACCESSDENIED; }
+  STDMETHODIMP CopyTo(IStream*, ULARGE_INTEGER, ULARGE_INTEGER*,
+                      ULARGE_INTEGER*) override {
+    return E_NOTIMPL;
+  }
+  STDMETHODIMP Commit(DWORD) override { return E_NOTIMPL; }
+  STDMETHODIMP Revert() override { return E_NOTIMPL; }
+  STDMETHODIMP LockRegion(ULARGE_INTEGER, ULARGE_INTEGER, DWORD) override {
+    return E_NOTIMPL;
+  }
+  STDMETHODIMP UnlockRegion(ULARGE_INTEGER, ULARGE_INTEGER, DWORD) override {
+    return E_NOTIMPL;
+  }
+  STDMETHODIMP Clone(IStream**) override { return E_NOTIMPL; }
+
+ private:
+  ComPtr<IStream> source_;
+  HANDLE read_pending_;
+  HANDLE data_ready_;
+  std::mutex mutex_;
+  std::atomic<bool> delayed_read_{false};
+};
+
 HRESULT CheckResult(const char* step, HRESULT result) {
   std::printf("%s returned 0x%08lX\n", step,
               static_cast<unsigned long>(result));
@@ -60,8 +146,7 @@ HRESULT CheckResult(const char* step, HRESULT result) {
   return result;
 }
 
-HRESULT CreateMemoryByteStream(const wchar_t* filename,
-                               IMFByteStream** result) {
+HRESULT CreateMemoryStream(const wchar_t* filename, IStream** result) {
   std::ifstream file(std::filesystem::path(filename),
                      std::ios::binary | std::ios::ate);
   if (!file)
@@ -79,13 +164,22 @@ HRESULT CreateMemoryByteStream(const wchar_t* filename,
                                   static_cast<UINT>(contents.size())));
   if (!memory)
     return E_OUTOFMEMORY;
-  return MFCreateMFByteStreamOnStream(memory.Get(), result);
+  return memory.CopyTo(result);
 }
 
 HRESULT LoadMediaStream(IMFMediaEngine* engine, const wchar_t* filename,
                         const EngineNotify& notify) {
+  ComPtr<IStream> source;
+  HRESULT hr = CreateMemoryStream(filename, &source);
+  if (FAILED(hr))
+    return hr;
+  auto staged_source = Make<StagedReadStream>(std::move(source));
+  if (!staged_source || !staged_source->valid())
+    return E_OUTOFMEMORY;
+  std::jthread producer(
+      [staged_source] { staged_source->ReleaseRemainingData(); });
   ComPtr<IMFByteStream> stream;
-  HRESULT hr = CreateMemoryByteStream(filename, &stream);
+  hr = MFCreateMFByteStreamOnStream(staged_source.Get(), &stream);
   if (FAILED(hr))
     return hr;
 
@@ -119,6 +213,9 @@ HRESULT LoadMediaStream(IMFMediaEngine* engine, const wchar_t* filename,
   if (FAILED(hr))
     return hr;
   std::printf("Native MPEG-4 source reported %lux%lu\n", width, height);
+  if (!staged_source->delayed_read())
+    return E_UNEXPECTED;
+  std::puts("The Media Engine completed a delayed read before parsing metadata.");
   return width == 64 && height == 64 ? S_OK : E_UNEXPECTED;
 }
 

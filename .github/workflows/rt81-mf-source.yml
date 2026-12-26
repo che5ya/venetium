@@ -20,7 +20,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Load a generated clear MP4 from memory with a protected-capable Media Engine
+      - name: Load MP4 metadata while delaying reads beyond the first bytes
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -31,7 +31,7 @@ jobs:
           $source = Join-Path $env:GITHUB_WORKSPACE 'deps\test-rt81-mf-bytestream.cc'
           $fixture = Join-Path $env:GITHUB_WORKSPACE 'deps\rt81-test.mp4'
           Set-Location -LiteralPath $env:RUNNER_TEMP
-          $commands = 'call "{0}" 10.0.26100.0 && cl /nologo /std:c++17 /W4 /WX /EHsc "{1}" /Fe:rt81-mf-bytestream.exe /link mfplat.lib mfuuid.lib ole32.lib oleaut32.lib shlwapi.lib' -f $vcvars, $source
+          $commands = 'call "{0}" 10.0.26100.0 && cl /nologo /std:c++20 /W4 /WX /EHsc "{1}" /Fe:rt81-mf-bytestream.exe /link mfplat.lib mfuuid.lib ole32.lib oleaut32.lib shlwapi.lib' -f $vcvars, $source
           & cmd.exe /d /c $commands
           if ($LASTEXITCODE -ne 0) { throw "Probe build failed with exit $LASTEXITCODE" }
           & ./rt81-mf-bytestream.exe $fixture
