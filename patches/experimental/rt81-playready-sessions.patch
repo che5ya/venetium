@@ -1,0 +1,486 @@
+Windows RT 8.1 ARM32: implement legacy PlayReady temporary sessions (WIP)
+
+Apply after the Venetium patch series to the Chromium tree pinned in RECIPE.md.
+This is the native license-session layer for issue #10. The factory selects
+IMFMediaKeys for com.microsoft.playready on Windows 8.1 ARM32 only. It keeps
+the per-origin store and uses the existing permission and EME message paths.
+Only temporary MP4/CENC sessions are handled. License traffic stays with the
+player, and the OS CDM owns all key material.
+
+This patch alone does not enable playback. Key-system discovery and service
+routing still require integration. The renderer needs a protected Media Engine
+path for IMFMediaKeys. The modern IMFContentDecryptionModule proxy cannot
+accept that interface. KeyAdded carries no per-key status. Do not advertise
+support to sites until the protected renderer and key status path are wired.
+
+diff --git a/media/cdm/win/media_foundation_cdm.cc b/media/cdm/win/media_foundation_cdm.cc
+index 27ce880..b5e3c55 100644
+--- a/media/cdm/win/media_foundation_cdm.cc
++++ b/media/cdm/win/media_foundation_cdm.cc
+@@ -415,9 +415,38 @@ MediaFoundationCdm::MediaFoundationCdm(
+ }
+ 
+ MediaFoundationCdm::~MediaFoundationCdm() {
++  if (legacy_keys_) {
++    weak_factory_.InvalidateWeakPtrs();
++    pending_sessions_.clear();
++    sessions_.clear();
++    legacy_keys_->Shutdown();
++  }
+   DVLOG_FUNC(1);
+ }
+ 
++HRESULT MediaFoundationCdm::InitializeLegacyPlayReady(
++    const std::wstring& store_path) {
++  if (store_path.empty() || legacy_keys_ || mf_cdm_) {
++    return E_INVALIDARG;
++  }
++  ComPtr<IMFMediaEngineClassFactoryEx> factory;
++  RETURN_IF_FAILED(CoCreateInstance(CLSID_MFMediaEngineClassFactory, nullptr,
++                                    CLSCTX_INPROC_SERVER,
++                                    IID_PPV_ARGS(&factory)));
++  base::win::ScopedBstr key_system(L"com.microsoft.playready");
++  base::win::ScopedBstr mime(L"video/mp4");
++  BOOL supported = FALSE;
++  RETURN_IF_FAILED(
++      factory->IsTypeSupported(mime.Get(), key_system.Get(), &supported));
++  if (!supported) {
++    return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
++  }
++  base::win::ScopedBstr path(store_path);
++  RETURN_IF_FAILED(
++      factory->CreateMediaKeys(key_system.Get(), path.Get(), &legacy_keys_));
++  return legacy_keys_ ? S_OK : E_UNEXPECTED;
++}
++
+ HRESULT MediaFoundationCdm::Initialize() {
+   if (MediaFoundationCdmModule::GetInstance()->IsOsCdm() &&
+       virtual_core_window_) {
+@@ -511,7 +540,7 @@ void MediaFoundationCdm::CreateSessionAndGenerateRequest(
+     std::unique_ptr<NewSessionCdmPromise> promise) {
+   DVLOG_FUNC(1);
+ 
+-  if (!mf_cdm_) {
++  if (!mf_cdm_ && !legacy_keys_) {
+     promise->reject(Exception::INVALID_STATE_ERROR, 0, "CDM Unavailable");
+     return;
+   }
+@@ -534,7 +563,13 @@ void MediaFoundationCdm::CreateSessionAndGenerateRequest(
+       uma_prefix_, session_message_cb_, session_keys_change_cb_,
+       session_expiration_update_cb_);
+ 
+-  HRESULT hr = session->Initialize(mf_cdm_.Get(), session_type);
++  HRESULT hr =
++      legacy_keys_
++          ? session->InitializeLegacy(
++                legacy_keys_.Get(), session_type,
++                base::BindRepeating(&MediaFoundationCdm::OnLegacySessionError,
++                                    weak_factory_.GetWeakPtr()))
++          : session->Initialize(mf_cdm_.Get(), session_type);
+ 
+   if (hr == DRM_E_TEE_INVALID_HWDRM_STATE) {
+     auto dummy_session_id = GenerateDummySessionId();
+@@ -604,7 +639,7 @@ void MediaFoundationCdm::UpdateSession(
+     std::unique_ptr<SimpleCdmPromise> promise) {
+   DVLOG_FUNC(1);
+ 
+-  if (!mf_cdm_) {
++  if (!mf_cdm_ && !legacy_keys_) {
+     promise->reject(Exception::INVALID_STATE_ERROR, 0, "CDM Unavailable");
+     return;
+   }
+@@ -630,7 +665,9 @@ void MediaFoundationCdm::UpdateSession(
+ 
+   // Failure to store the client token will not prevent the CDM from correctly
+   // functioning.
+-  StoreClientTokenIfNeeded();
++  if (!legacy_keys_) {
++    StoreClientTokenIfNeeded();
++  }
+ 
+   promise->resolve();
+ }
+@@ -741,13 +778,20 @@ MediaFoundationCdmSession* MediaFoundationCdm::GetSession(
+   return itr->second.get();
+ }
+ 
++void MediaFoundationCdm::OnLegacySessionError(const std::string& session_id) {
++  if (GetSession(session_id)) {
++    sessions_.erase(session_id);
++    session_closed_cb_.Run(session_id, CdmSessionClosedReason::kInternalError);
++  }
++}
++
+ void MediaFoundationCdm::CloseSessionInternal(
+     const std::string& session_id,
+     CdmSessionClosedReason reason,
+     std::unique_ptr<SimpleCdmPromise> promise) {
+   DVLOG_FUNC(1);
+ 
+-  if (!mf_cdm_) {
++  if (!mf_cdm_ && !legacy_keys_) {
+     promise->reject(Exception::INVALID_STATE_ERROR, 0, "CDM Unavailable");
+     return;
+   }
+diff --git a/media/cdm/win/media_foundation_cdm.h b/media/cdm/win/media_foundation_cdm.h
+index 11234da..7b734f7 100644
+--- a/media/cdm/win/media_foundation_cdm.h
++++ b/media/cdm/win/media_foundation_cdm.h
+@@ -6,6 +6,7 @@
+ #define MEDIA_CDM_WIN_MEDIA_FOUNDATION_CDM_H_
+ 
+ #include <mfcontentdecryptionmodule.h>
++#include <mfmediaengine.h>
+ #include <wrl.h>
+ 
+ #include <map>
+@@ -95,6 +96,9 @@ class MEDIA_EXPORT MediaFoundationCdm final : public ContentDecryptionModule,
+   // be called before any other methods.
+   HRESULT Initialize();
+ 
++  // Windows 8.1 uses the original Media Engine EME interfaces.
++  HRESULT InitializeLegacyPlayReady(const std::wstring& store_path);
++
+   // ContentDecryptionModule implementation.
+   void SetServerCertificate(const std::vector<uint8_t>& certificate,
+                             std::unique_ptr<SimpleCdmPromise> promise) override;
+@@ -132,6 +136,7 @@ class MEDIA_EXPORT MediaFoundationCdm final : public ContentDecryptionModule,
+ 
+   MediaFoundationCdmSession* GetSession(const std::string& session_id);
+ 
++  void OnLegacySessionError(const std::string& session_id);
+   void CloseSessionInternal(const std::string& session_id,
+                             CdmSessionClosedReason reason,
+                             std::unique_ptr<SimpleCdmPromise> promise);
+@@ -177,6 +182,7 @@ class MEDIA_EXPORT MediaFoundationCdm final : public ContentDecryptionModule,
+   SessionExpirationUpdateCB session_expiration_update_cb_;
+ 
+   Microsoft::WRL::ComPtr<IMFContentDecryptionModule> mf_cdm_;
++  Microsoft::WRL::ComPtr<IMFMediaKeys> legacy_keys_;
+ 
+   // Used to generate unique tokens for identifying pending sessions before
+   // session ID is available.
+diff --git a/media/cdm/win/media_foundation_cdm_factory.cc b/media/cdm/win/media_foundation_cdm_factory.cc
+index c9dd424..d724d7d 100644
+--- a/media/cdm/win/media_foundation_cdm_factory.cc
++++ b/media/cdm/win/media_foundation_cdm_factory.cc
+@@ -8,6 +8,7 @@
+ #include <mferror.h>
+ #include <mfmediaengine.h>
+ 
++#include "base/files/file_util.h"
+ #include "base/functional/bind.h"
+ #include "base/functional/callback_helpers.h"
+ #include "base/metrics/histogram_functions.h"
+@@ -15,9 +16,12 @@
+ #include "base/task/bind_post_task.h"
+ #include "base/task/thread_pool.h"
+ #include "base/win/windows_handle_util.h"
++#include "base/win/windows_version.h"
++#include "build/build_config.h"
+ #include "media/base/cdm_config.h"
+ #include "media/base/key_systems.h"
+ #include "media/base/win/mf_helpers.h"
++#include "media/cdm/cdm_paths.h"
+ #include "media/cdm/win/media_foundation_cdm.h"
+ #include "media/cdm/win/media_foundation_cdm_module.h"
+ #include "media/cdm/win/media_foundation_cdm_util.h"
+@@ -168,7 +172,27 @@ void MediaFoundationCdmFactory::InitializeMediaFoundationCdm(
+   auto bound_cdm_created_cb =
+       base::BindPostTaskToCurrentDefault(std::move(cdm_created_cb));
+ 
+-  HRESULT hr = cdm->Initialize();
++  HRESULT hr;
++#if defined(ARCH_CPU_ARMEL)
++  // Match only the legacy key system on Windows 8.1 ARM32. Keep the existing
++  // persistent-state and identifier permission checks and origin isolation.
++  if (base::win::GetVersion() == base::win::Version::WIN8_1 &&
++      cdm_config.key_system == "com.microsoft.playready") {
++    const auto& root = media_foundation_cdm_data->cdm_store_path_root;
++    if (root.empty()) {
++      hr = E_INVALIDARG;
++    } else {
++      auto path = GetCdmStorePath(root, media_foundation_cdm_data->origin_id,
++                                  cdm_config.key_system);
++      hr = base::CreateDirectory(path)
++               ? cdm->InitializeLegacyPlayReady(path.value())
++               : E_ACCESSDENIED;
++    }
++  } else
++#endif
++  {
++    hr = cdm->Initialize();
++  }
+ 
+   static bool s_first_initialize_reported = false;
+   if (!s_first_initialize_reported) {
+diff --git a/media/cdm/win/media_foundation_cdm_session.cc b/media/cdm/win/media_foundation_cdm_session.cc
+index be12c1c..3d32931 100644
+--- a/media/cdm/win/media_foundation_cdm_session.cc
++++ b/media/cdm/win/media_foundation_cdm_session.cc
+@@ -5,13 +5,16 @@
+ #include "media/cdm/win/media_foundation_cdm_session.h"
+ 
+ #include <memory>
++#include <utility>
+ 
+ #include "base/compiler_specific.h"
++#include "base/functional/bind.h"
+ #include "base/logging.h"
+ #include "base/metrics/histogram_functions.h"
+ #include "base/numerics/safe_conversions.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/task/bind_post_task.h"
++#include "base/win/scoped_bstr.h"
+ #include "base/win/scoped_co_mem.h"
+ #include "media/base/cdm_key_information.h"
+ #include "media/base/win/mf_helpers.h"
+@@ -105,6 +108,47 @@ CdmKeysInfo ToCdmKeysInfo(const MFMediaKeyStatus* key_statuses, int count) {
+   return keys_info;
+ }
+ 
++// Media Engine may notify on a worker thread, even during CreateSession.
++// All callbacks below are posted to the owning CDM sequence.
++class LegacySessionNotify final
++    : public RuntimeClass<RuntimeClassFlags<ClassicCom>,
++                          IMFMediaKeySessionNotify> {
++ public:
++  using MessageCB = base::RepeatingCallback<void(CdmMessageType,
++                                                 const std::vector<uint8_t>&)>;
++  using ErrorCB = base::RepeatingCallback<void(USHORT, DWORD)>;
++
++  HRESULT RuntimeClassInitialize(MessageCB message,
++                                 base::RepeatingClosure added,
++                                 ErrorCB error) {
++    message_ = std::move(message);
++    added_ = std::move(added);
++    error_ = std::move(error);
++    return S_OK;
++  }
++
++  // The page selects its license server. Never navigate to a CDM-supplied URL.
++  STDMETHODIMP_(void) KeyMessage(BSTR, const BYTE* data, DWORD size) override {
++    if (!data || !size) {
++      error_.Run(0, E_INVALIDARG);
++      return;
++    }
++    message_.Run(CdmMessageType::LICENSE_REQUEST,
++                 std::vector<uint8_t>(data, UNSAFE_TODO(data + size)));
++  }
++
++  STDMETHODIMP_(void) KeyAdded() override { added_.Run(); }
++
++  STDMETHODIMP_(void) KeyError(USHORT code, DWORD system_code) override {
++    error_.Run(code, system_code);
++  }
++
++ private:
++  MessageCB message_;
++  base::RepeatingClosure added_;
++  ErrorCB error_;
++};
++
+ class SessionCallbacks final
+     : public RuntimeClass<RuntimeClassFlags<ClassicCom>,
+                           IMFContentDecryptionModuleSessionCallbacks> {
+@@ -165,6 +209,10 @@ MediaFoundationCdmSession::MediaFoundationCdmSession(
+ }
+ 
+ MediaFoundationCdmSession::~MediaFoundationCdmSession() {
++  weak_factory_.InvalidateWeakPtrs();
++  if (legacy_session_ && !legacy_closed_) {
++    legacy_session_->Close();
++  }
+   DVLOG_FUNC(1);
+ }
+ 
+@@ -193,6 +241,21 @@ HRESULT MediaFoundationCdmSession::Initialize(
+   return S_OK;
+ }
+ 
++HRESULT MediaFoundationCdmSession::InitializeLegacy(
++    IMFMediaKeys* keys,
++    CdmSessionType type,
++    base::RepeatingCallback<void(const std::string&)> error_cb) {
++  if (!keys || !error_cb || legacy_keys_ || mf_cdm_session_) {
++    return E_INVALIDARG;
++  }
++  if (type != CdmSessionType::kTemporary) {
++    return E_NOTIMPL;
++  }
++  legacy_keys_ = keys;
++  legacy_error_cb_ = std::move(error_cb);
++  return S_OK;
++}
++
+ HRESULT MediaFoundationCdmSession::GenerateRequest(
+     EmeInitDataType init_data_type,
+     const std::vector<uint8_t>& init_data,
+@@ -202,6 +265,28 @@ HRESULT MediaFoundationCdmSession::GenerateRequest(
+ 
+   session_id_cb_ = std::move(session_id_cb);
+ 
++  if (legacy_keys_) {
++    if (init_data_type != EmeInitDataType::CENC || init_data.empty()) {
++      return E_INVALIDARG;
++    }
++    auto weak = weak_factory_.GetWeakPtr();
++    ComPtr<LegacySessionNotify> notify;
++    RETURN_IF_FAILED(MakeAndInitialize<LegacySessionNotify>(
++        &notify,
++        base::BindPostTaskToCurrentDefault(base::BindRepeating(
++            &MediaFoundationCdmSession::OnSessionMessage, weak)),
++        base::BindPostTaskToCurrentDefault(base::BindRepeating(
++            &MediaFoundationCdmSession::OnSessionKeysChange, weak)),
++        base::BindPostTaskToCurrentDefault(base::BindRepeating(
++            &MediaFoundationCdmSession::OnLegacyError, weak))));
++    base::win::ScopedBstr mime(L"video/mp4");
++    return WithUmaReported(
++        legacy_keys_->CreateSession(mime.Get(), init_data.data(),
++                                    base::checked_cast<DWORD>(init_data.size()),
++                                    nullptr, 0, notify.Get(), &legacy_session_),
++        "LegacyCreateSession");
++  }
++
+   RETURN_IF_FAILED(WithUmaReported(
+       mf_cdm_session_->GenerateRequest(
+           InitDataTypeToString(init_data_type), init_data.data(),
+@@ -219,6 +304,15 @@ HRESULT MediaFoundationCdmSession::Load(const std::string& session_id) {
+ HRESULT
+ MediaFoundationCdmSession::Update(const std::vector<uint8_t>& response) {
+   DVLOG_FUNC(1);
++  if (legacy_keys_) {
++    if (!legacy_session_ || legacy_closed_ || response.empty()) {
++      return E_INVALIDARG;
++    }
++    return WithUmaReported(
++        legacy_session_->Update(response.data(),
++                                base::checked_cast<DWORD>(response.size())),
++        "LegacyUpdate");
++  }
+   RETURN_IF_FAILED(WithUmaReported(
+       mf_cdm_session_->Update(reinterpret_cast<const BYTE*>(response.data()),
+                               base::checked_cast<DWORD>(response.size())),
+@@ -229,12 +323,23 @@ MediaFoundationCdmSession::Update(const std::vector<uint8_t>& response) {
+ 
+ HRESULT MediaFoundationCdmSession::Close() {
+   DVLOG_FUNC(1);
++  if (legacy_keys_) {
++    if (!legacy_session_ || legacy_closed_) {
++      return S_OK;
++    }
++    legacy_closed_ = true;
++    weak_factory_.InvalidateWeakPtrs();
++    return WithUmaReported(legacy_session_->Close(), "LegacyClose");
++  }
+   RETURN_IF_FAILED(WithUmaReported(mf_cdm_session_->Close(), "CloseSession"));
+   return S_OK;
+ }
+ 
+ HRESULT MediaFoundationCdmSession::Remove() {
+   DVLOG_FUNC(1);
++  if (legacy_keys_) {
++    return E_NOTIMPL;
++  }
+   RETURN_IF_FAILED(WithUmaReported(mf_cdm_session_->Remove(), "RemoveSession"));
+   RETURN_IF_FAILED(UpdateExpirationIfNeeded());
+   return S_OK;
+@@ -272,6 +377,13 @@ void MediaFoundationCdmSession::OnSessionKeysChange() {
+     return;
+   }
+ 
++  if (legacy_keys_) {
++    // KeyAdded provides no KIDs or per-key policy. Never invent usable keys.
++    session_keys_change_cb_.Run(session_id_, /*has_new_usable_key=*/false,
++                                CdmKeysInfo());
++    return;
++  }
++
+   base::win::ScopedCoMem<MFMediaKeyStatus> key_statuses;
+ 
+   UINT count = 0;
+@@ -293,18 +405,35 @@ void MediaFoundationCdmSession::OnSessionKeysChange() {
+   }
+ }
+ 
++void MediaFoundationCdmSession::OnLegacyError(USHORT code, DWORD system_code) {
++  DLOG(ERROR) << "PlayReady session error " << code << ", " << system_code;
++  if (session_id_cb_) {
++    std::move(session_id_cb_).Run("");
++    return;
++  }
++  if (!session_id_.empty()) {
++    auto cb = legacy_error_cb_;
++    const auto id = session_id_;
++    cb.Run(id);
++  }
++}
++
+ bool MediaFoundationCdmSession::SetSessionId() {
+   CHECK((session_id_.empty() && session_id_cb_));
+ 
+   base::win::ScopedCoMem<wchar_t> session_id;
+-  HRESULT hr = mf_cdm_session_->GetSessionId(&session_id);
+-  if (FAILED(hr) || !session_id) {
++  base::win::ScopedBstr legacy_id;
++  HRESULT hr = legacy_session_
++                   ? legacy_session_->get_SessionId(legacy_id.Receive())
++                   : mf_cdm_session_->GetSessionId(&session_id);
++  if (FAILED(hr) || (legacy_session_ ? !legacy_id.Get() : !session_id)) {
+     bool success = std::move(session_id_cb_).Run("");
+     CHECK(!success) << "Empty session ID should not be accepted";
+     return false;
+   }
+ 
+-  auto session_id_str = base::WideToUTF8(session_id.get());
++  auto session_id_str =
++      base::WideToUTF8(legacy_session_ ? legacy_id.Get() : session_id.get());
+   if (session_id_str.empty()) {
+     bool success = std::move(session_id_cb_).Run("");
+     CHECK(!success) << "Empty session ID should not be accepted";
+diff --git a/media/cdm/win/media_foundation_cdm_session.h b/media/cdm/win/media_foundation_cdm_session.h
+index f25daac..8ebac80 100644
+--- a/media/cdm/win/media_foundation_cdm_session.h
++++ b/media/cdm/win/media_foundation_cdm_session.h
+@@ -6,6 +6,7 @@
+ #define MEDIA_CDM_WIN_MEDIA_FOUNDATION_CDM_SESSION_H_
+ 
+ #include <mfcontentdecryptionmodule.h>
++#include <mfmediaengine.h>
+ #include <wrl.h>
+ 
+ #include <string>
+@@ -37,6 +38,12 @@ class MEDIA_EXPORT MediaFoundationCdmSession {
+   HRESULT Initialize(IMFContentDecryptionModule* mf_cdm,
+                      CdmSessionType session_type);
+ 
++  // On Windows 8.1 CreateSession also consumes the initialization data.
++  HRESULT InitializeLegacy(
++      IMFMediaKeys* keys,
++      CdmSessionType type,
++      base::RepeatingCallback<void(const std::string&)> error_cb);
++
+   // EME MediaKeySession methods. Returns S_OK on success, otherwise forwards
+   // the HRESULT from IMFContentDecryptionModuleSession.
+ 
+@@ -72,6 +79,8 @@ class MEDIA_EXPORT MediaFoundationCdmSession {
+                         const std::vector<uint8_t>& message);
+   void OnSessionKeysChange();
+ 
++  void OnLegacyError(USHORT code, DWORD system_code);
++
+   // Sets |session_id_| and returns whether the operation succeeded.
+   // Note: |this| could already been destructed if false is returned.
+   bool SetSessionId();
+@@ -87,6 +96,11 @@ class MEDIA_EXPORT MediaFoundationCdmSession {
+ 
+   Microsoft::WRL::ComPtr<IMFContentDecryptionModuleSession> mf_cdm_session_;
+ 
++  Microsoft::WRL::ComPtr<IMFMediaKeys> legacy_keys_;
++  Microsoft::WRL::ComPtr<IMFMediaKeySession> legacy_session_;
++  base::RepeatingCallback<void(const std::string&)> legacy_error_cb_;
++  bool legacy_closed_ = false;
++
+   // Callback passed in GenerateRequest() to return the session ID.
+   SessionIdCB session_id_cb_;
+ 
