@@ -93,10 +93,20 @@ foreach ($required in @('Include/10.0.26100.0/um/mfmediaengine.h', 'Lib/10.0.190
 Set-Location -LiteralPath $src
 # Chromium's default sync skips the V8 builtins profiles. The Thumb-2 recipe
 # uses the x86 Windows profile even with Chrome PGO set to phase zero.
-$profileTool = Join-Path $src 'v8/tools/builtins-pgo/download_profiles.py'
-Invoke-Native { python3 $profileTool download --depot-tools "$root/depot_tools" --check-v8-revision }
-if (-not (Test-Path -LiteralPath "$src/v8/tools/builtins-pgo/profiles/x86-rl.profile")) {
-    throw 'The V8 Windows x86 builtins profile was not downloaded'
+$profileUrl = 'https://storage.googleapis.com/chromium-v8-builtins-pgo/by-version/15.0.245.28'
+$profileMetadata = Invoke-RestMethod -Uri "$profileUrl/meta.json"
+$v8Revision = Invoke-Native { git -C "$src/v8" rev-parse HEAD }
+if ($profileMetadata.revision -ne $v8Revision) {
+    throw "The V8 builtins profiles do not match revision $v8Revision"
+}
+$profileHashes = @{
+    'x86-rl.profile' = 'ed2d729d157c7392f89208cb286c1320447318c5a6744f80977596cfff07d4be'
+    'x64-rl.profile' = 'cacf156761b098b950e723edd8cef7e6e3a0c66ee6971f02c9292558d7f49402'
+}
+foreach ($name in $profileHashes.Keys) {
+    $destination = Join-Path "$src/v8/tools/builtins-pgo/profiles" $name
+    Invoke-WebRequest -Uri "$profileUrl/$name" -OutFile $destination
+    Assert-FileHash $destination $profileHashes[$name]
 }
 $out = 'out/arm-rt81'
 New-Item -ItemType Directory -Path $out | Out-Null
