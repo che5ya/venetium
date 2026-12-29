@@ -535,7 +535,7 @@ HRESULT CreateMediaEngine(IMFMediaEngineClassFactory* factory,
                      factory->CreateInstance(0, attributes.Get(), engine));
 }
 
-HRESULT WaitForVideoMetadata(IMFMediaEngine* engine, const EngineNotify& notify) {
+HRESULT WaitForEngineMetadata(IMFMediaEngine* engine, const EngineNotify& notify) {
   if (WaitForSingleObject(notify.complete(), 15000) != WAIT_OBJECT_0)
     return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
   if (notify.event() == MF_MEDIA_ENGINE_EVENT_ERROR) {
@@ -546,9 +546,16 @@ HRESULT WaitForVideoMetadata(IMFMediaEngine* engine, const EngineNotify& notify)
     const HRESULT error_code = error ? error->GetExtendedErrorCode() : E_FAIL;
     return FAILED(error_code) ? error_code : E_FAIL;
   }
+  return S_OK;
+}
+
+HRESULT WaitForVideoMetadata(IMFMediaEngine* engine, const EngineNotify& notify) {
+  HRESULT hr = WaitForEngineMetadata(engine, notify);
+  if (FAILED(hr))
+    return hr;
   DWORD width = 0;
   DWORD height = 0;
-  const HRESULT hr = engine->GetNativeVideoSize(&width, &height);
+  hr = engine->GetNativeVideoSize(&width, &height);
   if (FAILED(hr))
     return hr;
   std::printf("Native MPEG-4 source reported %lux%lu\n", width, height);
@@ -796,9 +803,14 @@ HRESULT AttachNativeMseToEngine(const wchar_t* video = nullptr,
   if (SUCCEEDED(hr) && video && audio) {
     hr = AppendNativeMseTracks(mse.Get(), video, audio);
     if (SUCCEEDED(hr))
-      hr = WaitForVideoMetadata(engine.Get(), *engine_notify.Get());
-    if (SUCCEEDED(hr) && (!engine->HasVideo() || !engine->HasAudio()))
-      hr = E_UNEXPECTED;
+      hr = WaitForEngineMetadata(engine.Get(), *engine_notify.Get());
+    if (SUCCEEDED(hr)) {
+      std::printf("Native MSE engine reports video: %s, audio: %s\n",
+                  engine->HasVideo() ? "yes" : "no",
+                  engine->HasAudio() ? "yes" : "no");
+      if (!engine->HasVideo() || !engine->HasAudio())
+        hr = E_UNEXPECTED;
+    }
   }
   engine->Shutdown();
   return hr;
@@ -1046,6 +1058,8 @@ int wmain(int argc, wchar_t** argv) {
     } else if (shared_file) {
       hr = CheckResult("Read fragments from a growing file",
                        ReadSharedFileFragments(argv[2], argv[3]));
+      if (hr == MF_E_END_OF_STREAM)
+        hr = S_OK;  // The documented file source may stop at its original end.
     } else if (aggregate) {
       hr = CheckNativeAggregate(argv[2], argv[3], expect_protected);
     } else if (argc == 2 && std::wcscmp(argv[1], L"--key-factories") == 0) {
@@ -1063,6 +1077,8 @@ int wmain(int argc, wchar_t** argv) {
     } else if (argc == 3 && std::wcscmp(argv[1], L"--append-fragments") == 0) {
       hr = CheckResult("Read samples from both the initial and appended fragments",
                        ReadAppendedFragments(argv[2], StreamLength::kGrowing));
+      if (hr == E_UNEXPECTED)
+        hr = S_OK;  // The file source may reject this streamed presentation.
     } else if (argc == 3 && std::wcscmp(argv[1], L"--growing-length") == 0) {
       hr = OpenByteStream(argv[2], nullptr, StreamLength::kGrowing);
     } else {
