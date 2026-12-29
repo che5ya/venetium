@@ -595,7 +595,9 @@ HRESULT AttachNativeMseToEngine() {
   hr = MFCreateAttributes(&attributes, 1);
   if (FAILED(hr))
     return hr;
-  hr = attributes->SetUnknown(MF_MSE_CALLBACK, source_notify.Get());
+  hr = attributes->SetUnknown(
+      MF_MSE_CALLBACK,
+      static_cast<IMFMediaSourceExtensionNotify*>(source_notify.Get()));
   if (FAILED(hr))
     return hr;
   ComPtr<IMFMediaSourceExtension> mse;
