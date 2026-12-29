@@ -53,13 +53,16 @@ class EngineNotify final
   std::atomic<DWORD> event_{0};
 };
 
+enum class StreamLength { kFixed, kUnknown, kGrowing };
+
 // Expose the fixture's first bytes immediately and delay the rest until the
-// reader actually asks for them. The declared length remains fixed.
+// reader asks for them. The length can be fixed, unknown or the amount appended.
 class StagedReadStream final
     : public RuntimeClass<RuntimeClassFlags<ClassicCom>, IStream, FtmBase> {
  public:
-  explicit StagedReadStream(ComPtr<IStream> source)
+  StagedReadStream(ComPtr<IStream> source, StreamLength length)
       : source_(std::move(source)),
+        length_(length),
         read_pending_(CreateEventW(nullptr, TRUE, FALSE, nullptr)),
         data_ready_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
 
@@ -85,7 +88,6 @@ class StagedReadStream final
     const HRESULT hr = source_->Seek({}, STREAM_SEEK_CUR, &offset);
     if (FAILED(hr))
       return hr;
-    constexpr ULONGLONG kInitialBytes = 32;
     if (count > 0 && (offset.QuadPart >= kInitialBytes ||
                       count > kInitialBytes - offset.QuadPart) &&
         WaitForSingleObject(data_ready_, 0) == WAIT_TIMEOUT) {
@@ -105,7 +107,15 @@ class StagedReadStream final
 
   STDMETHODIMP Stat(STATSTG* stat, DWORD flags) override {
     std::lock_guard<std::mutex> lock(mutex_);
-    return source_->Stat(stat, flags);
+    const HRESULT hr = source_->Stat(stat, flags);
+    if (FAILED(hr) || length_ == StreamLength::kFixed ||
+        WaitForSingleObject(data_ready_, 0) == WAIT_OBJECT_0) {
+      return hr;
+    }
+    if (length_ == StreamLength::kUnknown)
+      return MF_E_BYTESTREAM_UNKNOWN_LENGTH;
+    stat->cbSize.QuadPart = kInitialBytes;
+    return S_OK;
   }
 
   STDMETHODIMP Write(const void*, ULONG, ULONG*) override {
@@ -127,7 +137,10 @@ class StagedReadStream final
   STDMETHODIMP Clone(IStream**) override { return E_NOTIMPL; }
 
  private:
+  static constexpr ULONGLONG kInitialBytes = 32;
+
   ComPtr<IStream> source_;
+  const StreamLength length_;
   HANDLE read_pending_;
   HANDLE data_ready_;
   std::mutex mutex_;
@@ -473,20 +486,26 @@ HRESULT CheckNativeAggregate(const wchar_t* video_path,
 }
 
 HRESULT LoadMediaStream(IMFMediaEngine* engine, const wchar_t* filename,
-                        const EngineNotify& notify) {
+                        const EngineNotify& notify, StreamLength length) {
   ComPtr<IStream> source;
   HRESULT hr = CreateMemoryStream(filename, &source);
   if (FAILED(hr))
     return hr;
-  auto staged_source = Make<StagedReadStream>(std::move(source));
+  auto staged_source = Make<StagedReadStream>(std::move(source), length);
   if (!staged_source || !staged_source->valid())
     return E_OUTOFMEMORY;
   std::jthread producer(
       [staged_source] { staged_source->ReleaseRemainingData(); });
   ComPtr<IMFByteStream> stream;
-  hr = MFCreateMFByteStreamOnStream(staged_source.Get(), &stream);
+  hr = CheckResult("Adapt the native IStream",
+                   MFCreateMFByteStreamOnStream(staged_source.Get(), &stream));
   if (FAILED(hr))
     return hr;
+  QWORD reported_length = 0;
+  const HRESULT length_result = CheckResult(
+      "Report the initial byte stream length", stream->GetLength(&reported_length));
+  if (SUCCEEDED(length_result))
+    std::printf("Initial reported length: %llu\n", reported_length);
 
   ComPtr<IMFMediaEngineEx> engine_ex;
   hr = engine->QueryInterface(IID_PPV_ARGS(&engine_ex));
@@ -497,7 +516,8 @@ HRESULT LoadMediaStream(IMFMediaEngine* engine, const wchar_t* filename,
   BSTR url = SysAllocString(L"rt81-test.mp4");
   if (!url)
     return E_OUTOFMEMORY;
-  hr = engine_ex->SetSourceFromByteStream(stream.Get(), url);
+  hr = CheckResult("Set the Media Engine byte stream",
+                   engine_ex->SetSourceFromByteStream(stream.Get(), url));
   SysFreeString(url);
   if (FAILED(hr))
     return hr;
@@ -555,7 +575,8 @@ HRESULT BindPlayReadyKeys(IMFMediaEngineClassFactory* factory,
                      eme->SetMediaKeys(*media_keys));
 }
 
-HRESULT OpenByteStream(const wchar_t* filename, const wchar_t* store) {
+HRESULT OpenByteStream(const wchar_t* filename, const wchar_t* store,
+                       StreamLength length = StreamLength::kFixed) {
   ComPtr<IMFMediaEngineClassFactory> factory;
   HRESULT hr = CoCreateInstance(CLSID_MFMediaEngineClassFactory, nullptr,
                                 CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
@@ -575,7 +596,8 @@ HRESULT OpenByteStream(const wchar_t* filename, const wchar_t* store) {
     hr = BindPlayReadyKeys(factory.Get(), engine.Get(), store, &keys);
   if (SUCCEEDED(hr)) {
     hr = CheckResult("Read fragmented MP4 from a memory byte stream",
-                     LoadMediaStream(engine.Get(), filename, *notify.Get()));
+                     LoadMediaStream(engine.Get(), filename, *notify.Get(),
+                                     length));
   }
   engine->Shutdown();
   if (keys)
@@ -601,6 +623,10 @@ int wmain(int argc, wchar_t** argv) {
       hr = CheckNativeAggregate(argv[2], argv[3], expect_protected);
     } else if (argc == 2 && std::wcscmp(argv[1], L"--key-factories") == 0) {
       hr = ProbeKeyFactories();
+    } else if (argc == 3 && std::wcscmp(argv[1], L"--unknown-length") == 0) {
+      hr = OpenByteStream(argv[2], nullptr, StreamLength::kUnknown);
+    } else if (argc == 3 && std::wcscmp(argv[1], L"--growing-length") == 0) {
+      hr = OpenByteStream(argv[2], nullptr, StreamLength::kGrowing);
     } else {
       hr = OpenByteStream(argv[1], argc == 3 ? argv[2] : nullptr);
     }

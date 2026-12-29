@@ -2,7 +2,7 @@ name: Verify the Media Foundation memory byte stream
 
 on:
   push:
-    branches: [codex/rt81-mf-source]
+    branches: [codex/rt81-mf-growing-source]
     paths:
       - .github/workflows/rt81-mf-source.yml
       - deps/test-rt81-mf-bytestream.cc
@@ -56,3 +56,20 @@ jobs:
           $audio = Join-Path $env:GITHUB_WORKSPACE 'deps\rt81-test-audio.mp4'
           & ./rt81-mf-bytestream.exe '--aggregate-protected' $video $audio
           if ($LASTEXITCODE -ne 0) { throw "Protected environment check failed with exit $LASTEXITCODE" }
+
+      - name: Load fragmented MP4 while the final byte length is unknown
+        shell: pwsh
+        run: |
+          Set-Location -LiteralPath $env:RUNNER_TEMP
+          $video = Join-Path $env:GITHUB_WORKSPACE 'deps/rt81-test.mp4'
+          & ./rt81-mf-bytestream.exe '--unknown-length' $video
+          if ($LASTEXITCODE -ne 0) { throw "Unknown byte length check failed with exit $LASTEXITCODE" }
+
+      - name: Load fragmented MP4 while the reported byte length grows
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          Set-Location -LiteralPath $env:RUNNER_TEMP
+          $video = Join-Path $env:GITHUB_WORKSPACE 'deps/rt81-test.mp4'
+          & ./rt81-mf-bytestream.exe '--growing-length' $video
+          if ($LASTEXITCODE -ne 0) { throw "Growing byte length check failed with exit $LASTEXITCODE" }
