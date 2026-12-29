@@ -9,6 +9,7 @@ on:
       - deps/prepare-rt81-arm32-browser.ps1
       - deps/rt81-assemble-without-sccache.patch
       - deps/rt81-eigen-arm32-intrinsics.patch
+      - deps/check-rt81-ninja-inputs.py
       - args/out-arm-rt21.gn
       - package/portable.py
 
@@ -104,6 +105,14 @@ jobs:
         shell: pwsh
         run: ./deps/prepare-rt81-arm32-browser.ps1
 
+      - name: Check declared inputs for the full browser target
+        shell: pwsh
+        run: |
+          $ninja = Join-Path $env:CHROMIUM_SRC 'third_party/ninja/ninja.exe'
+          $out = Join-Path $env:CHROMIUM_SRC $env:CHROMIUM_OUT
+          python3 ./deps/check-rt81-ninja-inputs.py $ninja $out
+          if ($LASTEXITCODE -ne 0) { throw 'The Chromium build is missing declared inputs' }
+
       - name: Build the Chromium browser
         id: browser
         shell: pwsh
@@ -120,8 +129,20 @@ jobs:
             'obj/third_party/tflite/tflite_kernels/add.obj',
             'obj/third_party/tflite/tflite_kernels/arg_min_max.obj'
           )
-          autoninja -C $env:CHROMIUM_OUT @objects
-          if ($LASTEXITCODE -ne 0) { throw 'ARM32 WebRTC or TensorFlow Lite compilation failed' }
+          $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+          $remaining = [int64]$env:RT81_BUILD_DEADLINE - $now
+          if ($remaining -le 0) { throw 'The build time budget expired during setup' }
+          # Build the regression targets first and keep going on independent
+          # targets, recording as many failures as the runner budget allows.
+          $targets = ($objects + 'chrome') -join ' '
+          $command = "autoninja -C $env:CHROMIUM_OUT -k 0 $targets"
+          $process = Start-Process -FilePath $env:ComSpec -ArgumentList '/d', '/c', $command -NoNewWindow -PassThru
+          if (!$process.WaitForExit([int]($remaining * 1000))) {
+            taskkill /PID $process.Id /T /F
+            throw 'The runner time budget expired. A retry can restore the compiler cache.'
+          }
+          if ($process.ExitCode -ne 0) { throw "Chromium browser target failed (exit $($process.ExitCode))" }
+
           foreach ($object in $objects) {
             $headers = & $env:VENETIUM_LLVM_READOBJ --file-headers "$env:CHROMIUM_OUT/$object"
             if ($LASTEXITCODE -ne 0 -or ($headers -join "`n") -notmatch 'Machine: IMAGE_FILE_MACHINE_ARMNT') {
@@ -129,16 +150,6 @@ jobs:
             }
             "Verified Windows Thumb-2 object $object"
           }
-
-          $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-          $remaining = [int64]$env:RT81_BUILD_DEADLINE - $now
-          if ($remaining -le 0) { throw 'The build time budget expired during setup' }
-          $process = Start-Process -FilePath $env:ComSpec -ArgumentList '/d', '/c', "autoninja -C $env:CHROMIUM_OUT chrome" -NoNewWindow -PassThru
-          if (!$process.WaitForExit([int]($remaining * 1000))) {
-            taskkill /PID $process.Id /T /F
-            throw 'The runner time budget expired. A retry can restore the compiler cache.'
-          }
-          if ($process.ExitCode -ne 0) { throw "Chromium browser target failed (exit $($process.ExitCode))" }
 
       - name: Stop the compiler cache server
         if: ${{ !cancelled() && steps.browser.outcome != 'skipped' }}
