@@ -90,6 +90,36 @@ foreach ($required in @('Include/10.0.26100.0/um/mfmediaengine.h', 'Lib/10.0.190
     if (-not (Test-Path -LiteralPath (Join-Path $sdk $required))) { throw "Windows SDK is missing $required" }
 }
 
+# ANGLE copies its compiler from the SDK's redist directory. The hosted
+# SDK omits ARM32, so use the build input from Venetium's Windows RT release.
+$armCompiler = Join-Path $sdk 'Redist/D3D/arm/d3dcompiler_47.dll'
+$armCompilerHash = '0b382d5c6c6a58bb87461cdc4527e73602c006ac17092014f1f78c8df76b5f7b'
+if (-not (Test-Path -LiteralPath $armCompiler)) {
+    $portableRelease = 'https://github.com/hamed7ir/venetium/releases/download/v1.4/venetium-150.0.7871.226-win8-8.1-arm32-thumb2.zip'
+    $compressed = Join-Path $root 'd3dcompiler_47.deflate'
+    $staged = Join-Path $root 'd3dcompiler_47.dll'
+    # Request only the pinned DLL entry's compressed data from the ZIP.
+    Invoke-Native {
+        curl.exe --fail --silent --show-error --location --retry 2 --max-filesize 1449693 `
+            --range 121196599-122646291 --output $compressed $portableRelease
+    }
+    Assert-FileHash $compressed 'b905900abad9655e423134b10069e7729f60b951a81dd3babfb162a7d857ff12'
+    $source = [IO.MemoryStream]::new([IO.File]::ReadAllBytes($compressed))
+    $inflate = [IO.Compression.DeflateStream]::new($source, [IO.Compression.CompressionMode]::Decompress)
+    $payload = [IO.MemoryStream]::new()
+    try {
+        $inflate.CopyTo($payload)
+        [IO.File]::WriteAllBytes($staged, $payload.ToArray())
+    } finally {
+        $inflate.Dispose()
+        $payload.Dispose()
+    }
+    Assert-FileHash $staged $armCompilerHash
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $armCompiler) | Out-Null
+    Copy-Item -LiteralPath $staged -Destination $armCompiler
+}
+Assert-FileHash $armCompiler $armCompilerHash
+
 Set-Location -LiteralPath $src
 # Chromium's default sync skips the V8 builtins profiles. The Thumb-2 recipe
 # uses the x86 Windows profile even with Chrome PGO set to phase zero.
