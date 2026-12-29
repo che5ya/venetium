@@ -347,8 +347,9 @@ HRESULT ReadAppendedFragments(const wchar_t* filename) {
     DWORD flags = 0;
     LONGLONG timestamp = 0;
     ComPtr<IMFSample> sample;
-    hr = reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, nullptr,
-                            &flags, &timestamp, &sample);
+    hr = reader->ReadSample(
+        static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), 0, nullptr,
+        &flags, &timestamp, &sample);
     if (FAILED(hr))
       return hr;
     if (flags & MF_SOURCE_READERF_ENDOFSTREAM)
