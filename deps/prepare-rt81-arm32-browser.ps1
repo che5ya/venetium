@@ -32,6 +32,8 @@ foreach ($entry in (Import-Csv -LiteralPath "$overlay/repositories.csv")) {
     Invoke-Native { git -C $directory apply --whitespace=nowarn --check $patch }
     Invoke-Native { git -C $directory apply --whitespace=nowarn $patch }
 }
+$assemblyPatch = Join-Path $repo 'deps/rt81-assemble-without-sccache.patch'
+Invoke-Native { git -C $src apply --whitespace=error $assemblyPatch }
 Invoke-Native { git -C $src diff --exit-code HEAD -- chrome/browser/os_crypt components/os_crypt crypto }
 foreach ($entry in (Import-Csv -LiteralPath "$overlay/inputs.csv")) {
     $inputPath = Join-Path "$overlay/files" $entry.file

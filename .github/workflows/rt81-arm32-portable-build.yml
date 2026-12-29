@@ -7,6 +7,7 @@ on:
       - .github/workflows/rt81-arm32-portable-build.yml
       - deps/rt81-ci-overlay.tar.gz
       - deps/prepare-rt81-arm32-browser.ps1
+      - deps/rt81-assemble-without-sccache.patch
       - args/out-arm-rt21.gn
       - package/portable.py
 
@@ -102,20 +103,29 @@ jobs:
         shell: pwsh
         run: ./deps/prepare-rt81-arm32-browser.ps1
 
-      - name: Link the Chromium browser
+      - name: Build the Chromium browser
         id: browser
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           Set-Location -LiteralPath $env:CHROMIUM_SRC
-          $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-          $remaining = [int64]$env:RT81_BUILD_DEADLINE - $now
-          if ($remaining -le 0) { throw 'The build time budget expired during setup' }
           $drive = Get-PSDrive -Name (Get-Item -LiteralPath .).PSDrive.Name
           "Free space before build: {0:N1} GiB" -f ($drive.Free / 1GB)
           $env:NINJA_STATUS = '[%f/%t @ %es] '
           sccache --start-server
           if ($LASTEXITCODE -ne 0) { throw 'sccache did not start' }
+          $armObject = 'obj/third_party/webrtc/common_audio/third_party/spl_sqrt_floor/spl_sqrt_floor/spl_sqrt_floor_arm.obj'
+          autoninja -C $env:CHROMIUM_OUT $armObject
+          if ($LASTEXITCODE -ne 0) { throw 'WebRTC ARM32 assembly failed' }
+          $headers = & $env:VENETIUM_LLVM_READOBJ --file-headers "$env:CHROMIUM_OUT/$armObject"
+          if ($LASTEXITCODE -ne 0 -or ($headers -join "`n") -notmatch 'Machine: IMAGE_FILE_MACHINE_ARMNT') {
+            throw 'The WebRTC object is not Windows Thumb-2'
+          }
+          'Verified the WebRTC assembly object as Windows Thumb-2'
+
+          $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+          $remaining = [int64]$env:RT81_BUILD_DEADLINE - $now
+          if ($remaining -le 0) { throw 'The build time budget expired during setup' }
           $process = Start-Process -FilePath $env:ComSpec -ArgumentList '/d', '/c', "autoninja -C $env:CHROMIUM_OUT chrome" -NoNewWindow -PassThru
           if (!$process.WaitForExit([int]($remaining * 1000))) {
             taskkill /PID $process.Id /T /F

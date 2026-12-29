@@ -1,0 +1,21 @@
+diff --git a/build/toolchain/win/toolchain.gni b/build/toolchain/win/toolchain.gni
+--- a/build/toolchain/win/toolchain.gni
++++ b/build/toolchain/win/toolchain.gni
+@@ -286,10 +286,16 @@ template("msvc_toolchain") {
+             # Venetium 0016: ARM32 GAS-syntax .S (libvpx ads2gas, webrtc, dav1d, ...) goes through clang as on arm64.
+             # MSVC armasm.exe cannot assemble it, and clang-cl cannot assemble armasm-syntax .asm (see crashpad).
+             _asm_target = "arm-windows"
+           } else {
+             _asm_target = "aarch64-pc-windows"
+           }
+-          ml = "${cl_prefix}${_clang_bin_path}/clang-cl${_exe} --target=${_asm_target}"
++          _asm_prefix = cl_prefix
++          if (toolchain_args.current_cpu == "arm" &&
++              toolchain_cc_wrapper == "sccache") {
++            # sccache's clang-cl parser doesn't recognize this rule's -o.
++            _asm_prefix = ""
++          }
++          ml = "${_asm_prefix}${_clang_bin_path}/clang-cl${_exe} --target=${_asm_target}"
+           if (toolchain_args.current_cpu == "arm") {
+             # Venetium 0016: Windows ARM32 is Thumb-2 only; GAS .S written for ARM mode or without IT blocks
+             # (libvpx ads2gas output, webrtc, dav1d, ffmpeg) assembles with implicit IT blocks.
