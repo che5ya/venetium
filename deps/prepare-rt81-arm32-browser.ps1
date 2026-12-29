@@ -51,9 +51,26 @@ foreach ($name in @($llvmName, $rustName)) {
     Assert-FileHash $archive $hashes[$name]
     Invoke-Native { tar -xf $archive -C $root }
 }
-Invoke-Native { gh run download 51886504469 --repo $env:GITHUB_REPOSITORY --name rt81-windows-bindgen --dir $bindgen }
-Remove-Item Env:GH_TOKEN
-Assert-FileHash "$bindgen/bin/bindgen.exe" 'c962b504c37c9d031bdc5acc4e902486be221e06ed8c58b01d9b0f5868384f43'
+# Build the pinned host bindgen with the compiler that will use its output.
+# The previous CI artifact had a short retention period.
+$bindgenSource = Join-Path $root 'bindgen-src'
+$bindgenRevision = 'd874de8d646d9b8a3e7ba2db2bcd52f2fba8f1f5'
+Invoke-Native { git init $bindgenSource }
+Invoke-Native { git -C $bindgenSource fetch --quiet --depth=1 https://github.com/rust-lang/rust-bindgen.git $bindgenRevision }
+Invoke-Native { git -C $bindgenSource checkout --quiet --detach FETCH_HEAD }
+$env:RUSTC = Join-Path $rust 'bin/rustc.exe'
+$env:LIBCLANG_PATH = Join-Path $llvm 'bin'
+Push-Location -LiteralPath $bindgenSource
+try {
+    Invoke-Native { cargo build --release --locked --package bindgen-cli --target x86_64-pc-windows-msvc }
+} finally {
+    Pop-Location
+    Remove-Item Env:RUSTC
+    Remove-Item Env:LIBCLANG_PATH
+}
+New-Item -ItemType Directory -Path "$bindgen/bin" | Out-Null
+Copy-Item -LiteralPath "$bindgenSource/target/x86_64-pc-windows-msvc/release/bindgen.exe" -Destination "$bindgen/bin"
+Copy-Item -LiteralPath "$llvm/bin/libclang.dll" -Destination "$bindgen/bin"
 $rustfmt = Invoke-Native { rustup which --toolchain stable rustfmt }
 $rustfmtBin = Split-Path -Parent $rustfmt
 Copy-Item -LiteralPath $rustfmt -Destination "$bindgen/bin/rustfmt.exe"
@@ -83,6 +100,9 @@ $overrides = @{
     rust_bindgen_root = $bindgen
     venetium_release_tag = ''
 }
+# The line tables are only used by PDBs and are not part of the portable ZIP.
+$argsText = $argsText -replace '(?m)^symbol_level\s*=.*$', 'symbol_level = 0'
+$argsText += "`ncc_wrapper = `"sccache`"`n"
 foreach ($option in $overrides.Keys) {
     $pattern = "(?m)^$option\s*=.*$"
     if ([regex]::Matches($argsText, $pattern).Count -ne 1) { throw "Unexpected GN argument $option" }

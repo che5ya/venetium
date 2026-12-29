@@ -13,20 +13,23 @@ Venetium run so far used); the installer's %(VersionDir)s split is not used (chr
 Exit 3 if a SwiftShader file would be packaged for arch 'arm32' (the 0021/0025 SwiftShader-off gate)."""
 import configparser, fnmatch, glob, hashlib, json, os, re, subprocess, sys, zipfile
 
-SRC = r"F:\cr\src"
-RELEASE = os.path.join(SRC, r"chrome\installer\mini_installer\chrome.release")
-FILESCFG = os.path.join(SRC, r"chrome\tools\build\win\FILES.cfg")
-GN = os.path.join(SRC, r"buildtools\win\gn.exe")
-READOBJ = r"F:\cr\rt21-cr\bin\llvm-readobj.exe"
+SRC = os.path.abspath(os.environ.get("VENETIUM_CHROMIUM_SRC", r"F:\cr\src"))
+RELEASE = os.path.join(SRC, "chrome", "installer", "mini_installer", "chrome.release")
+FILESCFG = os.path.join(SRC, "chrome", "tools", "build", "win", "FILES.cfg")
+GN = os.environ.get("VENETIUM_GN", os.path.join(SRC, "buildtools", "win", "gn.exe"))
+READOBJ = os.environ.get("VENETIUM_LLVM_READOBJ", r"F:\cr\rt21-cr\bin\llvm-readobj.exe")
 EXE_RENAME = {"chrome.exe": "venetium.exe"}
 ARGS = ["is_chrome_branded", "enable_hidpi", "use_v8_context_snapshot", "include_both_v8_snapshots", "dawn_use_built_dxc",
         "is_component_ffmpeg", "is_component_build", "enable_swiftshader"]
 
 
 def gn_args(out_dir):
-    env = dict(os.environ, DEPOT_TOOLS_WIN_TOOLCHAIN="0", vs2022_install=r"D:\Program Files\vs22buildtools",
+    env = dict(DEPOT_TOOLS_WIN_TOOLCHAIN="0", vs2022_install=r"D:\Program Files\vs22buildtools",
                GYP_MSVS_VERSION="2022", WINDOWSSDKDIR="D:\\Windows Kits\\10\\")
+    env.update(os.environ)
     r = subprocess.run([GN, "args", out_dir, "--list", "--short", "--json"], cwd=SRC, capture_output=True, text=True, env=env)
+    if r.returncode:
+        raise SystemExit(f"GN args failed ({r.returncode}): {r.stderr or r.stdout}")
     vals = {}
     for e in json.loads(r.stdout):
         if e["name"] in ARGS:
@@ -53,7 +56,8 @@ def sections_for(a):
 def read_release():
     cp = configparser.RawConfigParser(allow_no_value=True, delimiters=(":",))
     cp.optionxform = str  # keep case (the installer lower-cases and globs case-insensitively)
-    cp.read(RELEASE, encoding="utf-8")
+    with open(RELEASE, encoding="utf-8") as release:
+        cp.read_file(release)
     return cp
 
 
@@ -127,12 +131,17 @@ def machine(p):
 
 
 def main():
+    if len(sys.argv) == 1 or sys.argv[1] in ("--help", "-h"):
+        print(__doc__)
+        return
     if sys.argv[1] == "extras":  # python portable.py extras <out-dir> <tsv>: "rel<TAB>source" per 0074 extra (installer)
         with open(sys.argv[3], "w", encoding="utf-8", newline="\n") as f:
             for p, rel in venetium_extras(sys.argv[2]):
                 f.write(rel + "\t" + p + "\n")
         return
     mode, out_dir, arch = sys.argv[1], sys.argv[2], sys.argv[3]
+    if mode == "zip" and not os.path.isdir(out_dir):
+        raise SystemExit(f"REFUSING: build output directory does not exist: {out_dir}")
     a, use, files, findings = resolve(out_dir, arch)
     swift = [r for r in files if "swiftshader" in r.lower()]
     if arch == "arm32" and swift:
@@ -159,6 +168,14 @@ def main():
         return
     if mode == "zip":
         zpath = sys.argv[4]
+        missing = [name for name in ("venetium.exe", "chrome.dll") if name not in files]
+        if missing:
+            raise SystemExit(f"REFUSING: Chromium build output is incomplete: {missing}")
+        if arch == "arm32":
+            wrong_machine = [f"{path} ({pe_machine})" for path, _, _, pe_machine, _, _ in rows
+                             if path in ("venetium.exe", "chrome.dll") and pe_machine != "ARMNT"]
+            if wrong_machine:
+                raise SystemExit(f"REFUSING: expected ARMNT binaries for ARM32: {', '.join(wrong_machine)}")
         kit = sys.argv[sys.argv.index("--kit") + 1] if "--kit" in sys.argv else None
         root = os.path.splitext(os.path.basename(zpath))[0]
         if os.path.exists(zpath):

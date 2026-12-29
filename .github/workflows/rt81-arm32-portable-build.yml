@@ -1,0 +1,154 @@
+name: RT 8.1 ARM32 browser build
+
+on:
+  push:
+    branches: [codex/rt81-arm32-portable-build]
+    paths:
+      - .github/workflows/rt81-arm32-portable-build.yml
+      - deps/rt81-ci-overlay.tar.gz
+      - deps/prepare-rt81-arm32-browser.ps1
+      - args/out-arm-rt21.gn
+      - package/portable.py
+
+permissions:
+  contents: read
+
+jobs:
+  arm32-browser:
+    runs-on: windows-2022
+    timeout-minutes: 360
+    env:
+      DEPOT_TOOLS_UPDATE: '0'
+      DEPOT_TOOLS_WIN_TOOLCHAIN: '0'
+      GYP_MSVS_VERSION: '2022'
+      CHROMIUM_COMMIT: a432ac4385eeea1fffb88bb8785f778918a1a322
+      DEPOT_TOOLS_COMMIT: f16280dcfa3b87960a46ddd57f019f0f6a66c683
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up the compiler cache
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Reserve time at the end of a six-hour job to save compilation results.
+          "RT81_BUILD_DEADLINE=$([DateTimeOffset]::UtcNow.AddMinutes(305).ToUnixTimeSeconds())" >> $env:GITHUB_ENV
+          "SCCACHE_DIR=$env:RUNNER_TEMP/rt81-sccache" >> $env:GITHUB_ENV
+          'SCCACHE_CACHE_SIZE=6G' >> $env:GITHUB_ENV
+          $name = 'sccache-v0.23.0-x86_64-pc-windows-msvc'
+          $zip = Join-Path $env:RUNNER_TEMP "$name.zip"
+          Invoke-WebRequest -Uri "https://github.com/mozilla/sccache/releases/download/v0.23.0/$name.zip" -OutFile $zip
+          $expected = '7c206a459043cedd80071427ab405001db4dc839fef9eb39989f24246d3d201e'
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $expected) {
+            throw 'Unexpected sccache SHA-256'
+          }
+          Expand-Archive -LiteralPath $zip -DestinationPath $env:RUNNER_TEMP
+          (Join-Path $env:RUNNER_TEMP $name) >> $env:GITHUB_PATH
+
+      - name: Restore the browser compiler cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/rt81-sccache
+          key: rt81-full-v1-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: rt81-full-v1-${{ runner.os }}-
+
+      - name: Synchronize pinned Chromium and Windows build tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Invoke-Native([scriptblock] $Command) {
+            & $Command
+            if ($LASTEXITCODE -ne 0) { throw "Exit ${LASTEXITCODE}: $Command" }
+          }
+
+          $root = Join-Path $env:RUNNER_TEMP 'c'
+          $depot = Join-Path $root 'depot_tools'
+          $src = Join-Path $root 'src'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $env:vs2022_install = & $vswhere -version '[17.0,18.0)' -latest -products '*' -property installationPath
+          if (-not $env:vs2022_install) { throw 'Visual Studio 2022 was not found' }
+          "vs2022_install=$env:vs2022_install" >> $env:GITHUB_ENV
+          "CHROMIUM_SRC=$src" >> $env:GITHUB_ENV
+
+          New-Item -ItemType Directory -Path $depot, $src | Out-Null
+          Invoke-Native { git config --global core.longpaths true }
+          Invoke-Native { git config --global core.autocrlf false }
+          Invoke-Native { git -C $depot init }
+          Invoke-Native { git -C $depot fetch --depth=1 https://chromium.googlesource.com/chromium/tools/depot_tools.git $env:DEPOT_TOOLS_COMMIT }
+          Invoke-Native { git -C $depot checkout --detach FETCH_HEAD }
+          $env:Path = "$depot;$env:Path"
+          $depot >> $env:GITHUB_PATH
+          # Bootstrap the pinned tools without running their automatic Git update.
+          Invoke-Native { & "$depot\bootstrap\win_tools.bat" }
+          if (-not (Test-Path -LiteralPath "$depot\python3_bin_reldir.txt")) {
+            throw 'depot_tools Windows bootstrap did not install its Python launcher'
+          }
+
+          $remote = 'https://github.com/chromium/chromium.git'
+          Invoke-Native { git -C $src init }
+          Invoke-Native { git -C $src remote add origin $remote }
+          Invoke-Native { git -C $src fetch --depth=1 origin $env:CHROMIUM_COMMIT }
+          Invoke-Native { git -C $src checkout --detach FETCH_HEAD }
+          Set-Location $root
+          Invoke-Native { gclient config --name src $remote }
+          Invoke-Native { gclient sync --no-history --revision "src@$env:CHROMIUM_COMMIT" }
+          $commit = git -C $src rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $commit -ne $env:CHROMIUM_COMMIT) {
+            throw 'Unexpected synchronized Chromium commit'
+          }
+
+      - name: Apply the patches and generate the Thumb-2 browser build files
+        shell: pwsh
+        run: ./deps/prepare-rt81-arm32-browser.ps1
+
+      - name: Link the Chromium browser
+        id: browser
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Location -LiteralPath $env:CHROMIUM_SRC
+          $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+          $remaining = [int64]$env:RT81_BUILD_DEADLINE - $now
+          if ($remaining -le 0) { throw 'The build time budget expired during setup' }
+          $drive = Get-PSDrive -Name (Get-Item -LiteralPath .).PSDrive.Name
+          "Free space before build: {0:N1} GiB" -f ($drive.Free / 1GB)
+          $env:NINJA_STATUS = '[%f/%t @ %es] '
+          sccache --version
+          if ($LASTEXITCODE -ne 0) { throw 'sccache did not start' }
+          $process = Start-Process -FilePath $env:ComSpec -ArgumentList '/d', '/c', "autoninja -C $env:CHROMIUM_OUT chrome" -NoNewWindow -PassThru
+          if (!$process.WaitForExit([int]($remaining * 1000))) {
+            taskkill /PID $process.Id /T /F
+            throw 'The runner time budget expired. A retry can restore the compiler cache.'
+          }
+          if ($process.ExitCode -ne 0) { throw "Chromium browser target failed (exit $($process.ExitCode))" }
+
+      - name: Stop the compiler cache server
+        if: ${{ !cancelled() && steps.browser.outcome != 'skipped' }}
+        shell: pwsh
+        run: |
+          sccache --show-stats
+          sccache --stop-server
+
+      - name: Save the browser compiler cache
+        if: ${{ !cancelled() && steps.browser.outcome != 'skipped' }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/rt81-sccache
+          key: rt81-full-v1-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Verify the ARM32 portable package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:CHROMIUM_SRC $env:CHROMIUM_OUT
+          $env:VENETIUM_CHROMIUM_SRC = $env:CHROMIUM_SRC
+          $env:VENETIUM_GN = Join-Path $env:CHROMIUM_SRC 'buildtools/win/gn.exe'
+          $env:WINDOWSSDKDIR = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits/10/'
+          $zip = Join-Path $env:RUNNER_TEMP 'venetium-rt81-arm32-build-check.zip'
+          ./installer/build-set-icon.ps1 -OutDir $out
+          python ./package/portable.py zip $out arm32 $zip
+          if ($LASTEXITCODE -ne 0) { throw 'ARM32 portable packaging failed' }
+          python -m zipfile --test $zip
+          if ($LASTEXITCODE -ne 0) { throw 'The ZIP integrity check failed' }
+          'ARM32 browser ZIP passed structural checks. The PlayReady playback integration is still pending.' >> $env:GITHUB_STEP_SUMMARY
