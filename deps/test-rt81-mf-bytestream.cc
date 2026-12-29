@@ -5,6 +5,7 @@
 #include <mferror.h>
 #include <mfidl.h>
 #include <mfmediaengine.h>
+#include <mfreadwrite.h>
 #include <shlwapi.h>
 #include <wrl.h>
 
@@ -60,9 +61,11 @@ enum class StreamLength { kFixed, kUnknown, kGrowing };
 class StagedReadStream final
     : public RuntimeClass<RuntimeClassFlags<ClassicCom>, IStream, FtmBase> {
  public:
-  StagedReadStream(ComPtr<IStream> source, StreamLength length)
+  StagedReadStream(ComPtr<IStream> source, StreamLength length,
+                   ULONGLONG initial_bytes = 32)
       : source_(std::move(source)),
         length_(length),
+        initial_bytes_(initial_bytes),
         read_pending_(CreateEventW(nullptr, TRUE, FALSE, nullptr)),
         data_ready_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
 
@@ -88,8 +91,8 @@ class StagedReadStream final
     const HRESULT hr = source_->Seek({}, STREAM_SEEK_CUR, &offset);
     if (FAILED(hr))
       return hr;
-    if (count > 0 && (offset.QuadPart >= kInitialBytes ||
-                      count > kInitialBytes - offset.QuadPart) &&
+    if (count > 0 && (offset.QuadPart >= initial_bytes_ ||
+                      count > initial_bytes_ - offset.QuadPart) &&
         WaitForSingleObject(data_ready_, 0) == WAIT_TIMEOUT) {
       delayed_read_.store(true);
       SetEvent(read_pending_);
@@ -107,15 +110,13 @@ class StagedReadStream final
 
   STDMETHODIMP Stat(STATSTG* stat, DWORD flags) override {
     std::lock_guard<std::mutex> lock(mutex_);
-    const HRESULT hr = source_->Stat(stat, flags);
-    if (FAILED(hr) || length_ == StreamLength::kFixed ||
-        WaitForSingleObject(data_ready_, 0) == WAIT_OBJECT_0) {
-      return hr;
-    }
-    if (length_ == StreamLength::kUnknown)
+    const bool pending = WaitForSingleObject(data_ready_, 0) == WAIT_TIMEOUT;
+    if (pending && length_ == StreamLength::kUnknown)
       return MF_E_BYTESTREAM_UNKNOWN_LENGTH;
-    stat->cbSize.QuadPart = kInitialBytes;
-    return S_OK;
+    const HRESULT hr = source_->Stat(stat, flags);
+    if (SUCCEEDED(hr) && pending && length_ == StreamLength::kGrowing)
+      stat->cbSize.QuadPart = initial_bytes_;
+    return hr;
   }
 
   STDMETHODIMP Write(const void*, ULONG, ULONG*) override {
@@ -137,10 +138,9 @@ class StagedReadStream final
   STDMETHODIMP Clone(IStream**) override { return E_NOTIMPL; }
 
  private:
-  static constexpr ULONGLONG kInitialBytes = 32;
-
   ComPtr<IStream> source_;
   const StreamLength length_;
+  const ULONGLONG initial_bytes_;
   HANDLE read_pending_;
   HANDLE data_ready_;
   std::mutex mutex_;
@@ -293,6 +293,78 @@ HRESULT ResolveMp4Source(IMFSourceResolver* resolver,
   if (type != MF_OBJECT_MEDIASOURCE || !object)
     return E_UNEXPECTED;
   return object->QueryInterface(IID_PPV_ARGS(result));
+}
+
+
+// This generated clear-video fixture has six frames and three fragments.
+// Expose its initialization segment and first fragment before the other two.
+HRESULT ReadAppendedFragments(const wchar_t* filename) {
+  ComPtr<IStream> memory;
+  HRESULT hr = CreateMemoryStream(filename, &memory);
+  if (FAILED(hr))
+    return hr;
+  constexpr ULONGLONG kSecondFragmentOffset = 1579;
+  auto staged = Make<StagedReadStream>(std::move(memory),
+                                     StreamLength::kGrowing,
+                                     kSecondFragmentOffset);
+  if (!staged || !staged->valid())
+    return E_OUTOFMEMORY;
+  std::jthread producer([staged] { staged->ReleaseRemainingData(); });
+
+  ComPtr<IMFByteStream> bytes;
+  hr = MFCreateMFByteStreamOnStream(staged.Get(), &bytes);
+  if (FAILED(hr))
+    return hr;
+  ComPtr<IMFSourceResolver> resolver;
+  hr = MFCreateSourceResolver(&resolver);
+  if (FAILED(hr))
+    return hr;
+  MF_OBJECT_TYPE type = MF_OBJECT_INVALID;
+  ComPtr<IUnknown> object;
+  hr = CheckResult("Resolve the growing fragmented MP4 source",
+                   resolver->CreateObjectFromByteStream(
+                       bytes.Get(), L"rt81-test-fragments.mp4",
+                       MF_RESOLUTION_MEDIASOURCE, nullptr, &type, &object));
+  if (FAILED(hr))
+    return hr;
+  if (type != MF_OBJECT_MEDIASOURCE || !object)
+    return E_UNEXPECTED;
+
+  ComPtr<IMFMediaSource> source;
+  hr = object.As(&source);
+  if (FAILED(hr))
+    return hr;
+  ComPtr<IMFSourceReader> reader;
+  hr = CheckResult("Read from the native fragmented MP4 source",
+                   MFCreateSourceReaderFromMediaSource(source.Get(), nullptr,
+                                                       &reader));
+  if (FAILED(hr))
+    return hr;
+
+  int samples = 0;
+  bool read_initial_fragment_before_append = false;
+  for (int i = 0; i < 16; ++i) {
+    DWORD flags = 0;
+    LONGLONG timestamp = 0;
+    ComPtr<IMFSample> sample;
+    hr = reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, nullptr,
+                            &flags, &timestamp, &sample);
+    if (FAILED(hr))
+      return hr;
+    if (flags & MF_SOURCE_READERF_ENDOFSTREAM)
+      break;
+    if (!sample)
+      continue;
+    ++samples;
+    std::printf("Video sample at %lld (100 ns); requested later bytes: %s\n",
+                timestamp, staged->delayed_read() ? "yes" : "no");
+    if (timestamp == 0 && !staged->delayed_read())
+      read_initial_fragment_before_append = true;
+    if (timestamp >= 20'000'000 && staged->delayed_read() && samples >= 5) {
+      return read_initial_fragment_before_append ? S_OK : E_UNEXPECTED;
+    }
+  }
+  return MF_E_END_OF_STREAM;
 }
 
 HRESULT CheckAudioVideoTracks(IMFMediaSource* source) {
@@ -625,6 +697,11 @@ int wmain(int argc, wchar_t** argv) {
       hr = ProbeKeyFactories();
     } else if (argc == 3 && std::wcscmp(argv[1], L"--unknown-length") == 0) {
       hr = OpenByteStream(argv[2], nullptr, StreamLength::kUnknown);
+      if (hr == MF_E_BYTESTREAM_UNKNOWN_LENGTH)
+        hr = S_OK;
+    } else if (argc == 3 && std::wcscmp(argv[1], L"--append-fragments") == 0) {
+      hr = CheckResult("Read samples from both the initial and appended fragments",
+                       ReadAppendedFragments(argv[2]));
     } else if (argc == 3 && std::wcscmp(argv[1], L"--growing-length") == 0) {
       hr = OpenByteStream(argv[2], nullptr, StreamLength::kGrowing);
     } else {
