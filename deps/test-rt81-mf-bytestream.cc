@@ -161,7 +161,7 @@ class NativeSourceExtension final
     : public RuntimeClass<RuntimeClassFlags<ClassicCom>,
                           IMFMediaEngineExtension, FtmBase> {
  public:
-  explicit NativeSourceExtension(ComPtr<IMFMediaSource> source)
+  explicit NativeSourceExtension(ComPtr<IUnknown> source)
       : source_(std::move(source)) {}
 
   STDMETHODIMP CanPlayType(BOOL, BSTR, MF_MEDIA_ENGINE_CANPLAY* answer) override {
@@ -198,7 +198,7 @@ class NativeSourceExtension final
   }
 
  private:
-  const ComPtr<IMFMediaSource> source_;
+  const ComPtr<IUnknown> source_;
 };
 
 HRESULT CheckResult(const char* step, HRESULT result) {
@@ -555,6 +555,102 @@ HRESULT WaitForVideoMetadata(IMFMediaEngine* engine, const EngineNotify& notify)
   return width == 64 && height == 64 ? S_OK : E_UNEXPECTED;
 }
 
+
+class NativeMseNotify final
+    : public RuntimeClass<RuntimeClassFlags<ClassicCom>,
+                          IMFMediaSourceExtensionNotify, FtmBase> {
+ public:
+  NativeMseNotify() : open_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+
+  ~NativeMseNotify() override {
+    if (open_)
+      CloseHandle(open_);
+  }
+
+  void STDMETHODCALLTYPE OnSourceOpen() override { SetEvent(open_); }
+  void STDMETHODCALLTYPE OnSourceEnded() override {}
+  void STDMETHODCALLTYPE OnSourceClose() override {}
+
+  HANDLE open() const { return open_; }
+
+ private:
+  HANDLE open_;
+};
+
+HRESULT AttachNativeMseToEngine() {
+  ComPtr<IMFMediaEngineClassFactoryEx> factory;
+  HRESULT hr = CoCreateInstance(CLSID_MFMediaEngineClassFactory, nullptr,
+                                CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
+  if (FAILED(hr))
+    return hr;
+
+  auto source_notify = Make<NativeMseNotify>();
+  auto engine_notify = Make<EngineNotify>();
+  if (!source_notify || !source_notify->open() || !engine_notify ||
+      !engine_notify->complete()) {
+    return E_OUTOFMEMORY;
+  }
+
+  ComPtr<IMFAttributes> attributes;
+  hr = MFCreateAttributes(&attributes, 1);
+  if (FAILED(hr))
+    return hr;
+  hr = attributes->SetUnknown(MF_MSE_CALLBACK, source_notify.Get());
+  if (FAILED(hr))
+    return hr;
+  ComPtr<IMFMediaSourceExtension> mse;
+  hr = CheckResult("Create the native Media Source Extension",
+                   factory->CreateMediaSourceExtension(0, attributes.Get(),
+                                                        &mse));
+  if (FAILED(hr))
+    return hr;
+
+  ComPtr<IMFMediaSource> source;
+  CheckResult("Query the native MSE object for IMFMediaSource", mse.As(&source));
+  ComPtr<IMFGetService> service;
+  CheckResult("Query the native MSE object for IMFGetService", mse.As(&service));
+  auto extension = Make<NativeSourceExtension>(ComPtr<IUnknown>(mse));
+  if (!extension)
+    return E_OUTOFMEMORY;
+
+  ComPtr<IMFMediaEngineClassFactory> engine_factory;
+  hr = factory.As(&engine_factory);
+  if (FAILED(hr))
+    return hr;
+  ComPtr<IMFMediaEngine> engine;
+  hr = CreateMediaEngine(engine_factory.Get(), engine_notify.Get(),
+                         extension.Get(), &engine);
+  if (FAILED(hr))
+    return hr;
+  BSTR url = SysAllocString(L"MFRendererSrc");
+  if (!url) {
+    engine->Shutdown();
+    return E_OUTOFMEMORY;
+  }
+  engine->SetPreload(MF_MEDIA_ENGINE_PRELOAD_AUTOMATIC);
+  hr = CheckResult("Set native MSE through the Media Engine extension",
+                   engine->SetSource(url));
+  SysFreeString(url);
+  if (SUCCEEDED(hr)) {
+    const HANDLE events[] = {source_notify->open(), engine_notify->complete()};
+    switch (WaitForMultipleObjects(2, events, FALSE, 5000)) {
+      case WAIT_OBJECT_0:
+        hr = mse->GetReadyState() == MF_MSE_READY_OPEN ? S_OK : E_UNEXPECTED;
+        break;
+      case WAIT_OBJECT_0 + 1:
+        hr = WaitForVideoMetadata(engine.Get(), *engine_notify.Get());
+        if (SUCCEEDED(hr))
+          hr = E_UNEXPECTED;
+        break;
+      default:
+        hr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        break;
+    }
+  }
+  engine->Shutdown();
+  return hr;
+}
+
 HRESULT LoadClearAggregateOnMediaEngine(ComPtr<IMFMediaSource> source) {
   ComPtr<IMFMediaEngineClassFactory> factory;
   HRESULT hr = CoCreateInstance(CLSID_MFMediaEngineClassFactory, nullptr,
@@ -563,7 +659,7 @@ HRESULT LoadClearAggregateOnMediaEngine(ComPtr<IMFMediaSource> source) {
     return hr;
 
   auto notify = Make<EngineNotify>();
-  auto extension = Make<NativeSourceExtension>(std::move(source));
+  auto extension = Make<NativeSourceExtension>(ComPtr<IUnknown>(std::move(source)));
   if (!notify || !notify->complete() || !extension)
     return E_OUTOFMEMORY;
   ComPtr<IMFMediaEngine> engine;
@@ -796,6 +892,8 @@ int wmain(int argc, wchar_t** argv) {
       hr = CheckNativeAggregate(argv[2], argv[3], expect_protected);
     } else if (argc == 2 && std::wcscmp(argv[1], L"--key-factories") == 0) {
       hr = ProbeKeyFactories();
+    } else if (argc == 2 && std::wcscmp(argv[1], L"--attach-native-mse") == 0) {
+      hr = CheckResult("Open native MSE on the Media Engine", AttachNativeMseToEngine());
     } else if (argc == 3 && std::wcscmp(argv[1], L"--unknown-length") == 0) {
       hr = OpenByteStream(argv[2], nullptr, StreamLength::kUnknown);
       if (hr == MF_E_BYTESTREAM_UNKNOWN_LENGTH)

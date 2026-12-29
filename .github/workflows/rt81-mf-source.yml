@@ -101,3 +101,11 @@ jobs:
           $video = Join-Path $env:GITHUB_WORKSPACE 'deps/rt81-test-fragments.mp4'
           & ./rt81-mf-bytestream.exe '--append-shared-file' $video (Join-Path $env:RUNNER_TEMP 'rt81-test-appended.mp4')
           if ($LASTEXITCODE -ne 0) { throw "Write-sharing byte stream check failed with exit $LASTEXITCODE" }
+
+      - name: Open a native Media Source Extension on the Media Engine
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          Set-Location -LiteralPath $env:RUNNER_TEMP
+          & ./rt81-mf-bytestream.exe '--attach-native-mse'
+          if ($LASTEXITCODE -ne 0) { throw "Native MSE attachment check failed with exit $LASTEXITCODE" }
