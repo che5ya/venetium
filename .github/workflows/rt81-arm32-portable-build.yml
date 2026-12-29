@@ -114,7 +114,7 @@ jobs:
           $drive = Get-PSDrive -Name (Get-Item -LiteralPath .).PSDrive.Name
           "Free space before build: {0:N1} GiB" -f ($drive.Free / 1GB)
           $env:NINJA_STATUS = '[%f/%t @ %es] '
-          sccache --version
+          sccache --start-server
           if ($LASTEXITCODE -ne 0) { throw 'sccache did not start' }
           $process = Start-Process -FilePath $env:ComSpec -ArgumentList '/d', '/c', "autoninja -C $env:CHROMIUM_OUT chrome" -NoNewWindow -PassThru
           if (!$process.WaitForExit([int]($remaining * 1000))) {

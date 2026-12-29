@@ -91,6 +91,13 @@ foreach ($required in @('Include/10.0.26100.0/um/mfmediaengine.h', 'Lib/10.0.190
 }
 
 Set-Location -LiteralPath $src
+# Chromium's default sync skips the V8 builtins profiles. The Thumb-2 recipe
+# uses the x86 Windows profile even with Chrome PGO set to phase zero.
+$profileTool = Join-Path $src 'v8/tools/builtins-pgo/download_profiles.py'
+Invoke-Native { python3 $profileTool download --depot-tools "$root/depot_tools" --check-v8-revision }
+if (-not (Test-Path -LiteralPath "$src/v8/tools/builtins-pgo/profiles/x86-rl.profile")) {
+    throw 'The V8 Windows x86 builtins profile was not downloaded'
+}
 $out = 'out/arm-rt81'
 New-Item -ItemType Directory -Path $out | Out-Null
 $argsText = Get-Content -LiteralPath "$repo/args/out-arm-rt21.gn" -Raw
