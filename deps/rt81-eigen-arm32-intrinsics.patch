@@ -1,0 +1,14 @@
+diff --git a/unsupported/Eigen/src/Tensor/TensorIntDiv.h b/unsupported/Eigen/src/Tensor/TensorIntDiv.h
+--- a/unsupported/Eigen/src/Tensor/TensorIntDiv.h
++++ b/unsupported/Eigen/src/Tensor/TensorIntDiv.h
+@@ -13,6 +13,10 @@
+ // IWYU pragma: private
+ #include "./InternalHeaderCheck.h"
+
++#if defined(_M_ARM)
++#include <intrin.h>
++#endif
++
+ namespace Eigen {
+
+ namespace internal {

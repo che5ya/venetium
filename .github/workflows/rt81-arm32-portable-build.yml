@@ -8,6 +8,7 @@ on:
       - deps/rt81-ci-overlay.tar.gz
       - deps/prepare-rt81-arm32-browser.ps1
       - deps/rt81-assemble-without-sccache.patch
+      - deps/rt81-eigen-arm32-intrinsics.patch
       - args/out-arm-rt21.gn
       - package/portable.py
 
@@ -114,14 +115,20 @@ jobs:
           $env:NINJA_STATUS = '[%f/%t @ %es] '
           sccache --start-server
           if ($LASTEXITCODE -ne 0) { throw 'sccache did not start' }
-          $armObject = 'obj/third_party/webrtc/common_audio/third_party/spl_sqrt_floor/spl_sqrt_floor/spl_sqrt_floor_arm.obj'
-          autoninja -C $env:CHROMIUM_OUT $armObject
-          if ($LASTEXITCODE -ne 0) { throw 'WebRTC ARM32 assembly failed' }
-          $headers = & $env:VENETIUM_LLVM_READOBJ --file-headers "$env:CHROMIUM_OUT/$armObject"
-          if ($LASTEXITCODE -ne 0 -or ($headers -join "`n") -notmatch 'Machine: IMAGE_FILE_MACHINE_ARMNT') {
-            throw 'The WebRTC object is not Windows Thumb-2'
+          $objects = @(
+            'obj/third_party/webrtc/common_audio/third_party/spl_sqrt_floor/spl_sqrt_floor/spl_sqrt_floor_arm.obj',
+            'obj/third_party/tflite/tflite_kernels/add.obj',
+            'obj/third_party/tflite/tflite_kernels/arg_min_max.obj'
+          )
+          autoninja -C $env:CHROMIUM_OUT @objects
+          if ($LASTEXITCODE -ne 0) { throw 'ARM32 WebRTC or TensorFlow Lite compilation failed' }
+          foreach ($object in $objects) {
+            $headers = & $env:VENETIUM_LLVM_READOBJ --file-headers "$env:CHROMIUM_OUT/$object"
+            if ($LASTEXITCODE -ne 0 -or ($headers -join "`n") -notmatch 'Machine: IMAGE_FILE_MACHINE_ARMNT') {
+              throw "Expected a Windows Thumb-2 object for $object"
+            }
+            "Verified Windows Thumb-2 object $object"
           }
-          'Verified the WebRTC assembly object as Windows Thumb-2'
 
           $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
           $remaining = [int64]$env:RT81_BUILD_DEADLINE - $now
