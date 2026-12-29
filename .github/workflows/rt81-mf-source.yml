@@ -109,3 +109,13 @@ jobs:
           Set-Location -LiteralPath $env:RUNNER_TEMP
           & ./rt81-mf-bytestream.exe '--attach-native-mse'
           if ($LASTEXITCODE -ne 0) { throw "Native MSE attachment check failed with exit $LASTEXITCODE" }
+
+      - name: Append H.264 fragments and a separate AAC track to native MSE
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          Set-Location -LiteralPath $env:RUNNER_TEMP
+          $video = Join-Path $env:GITHUB_WORKSPACE 'deps/rt81-test-fragments.mp4'
+          $audio = Join-Path $env:GITHUB_WORKSPACE 'deps/rt81-test-audio.mp4'
+          & ./rt81-mf-bytestream.exe '--append-native-mse' $video $audio
+          if ($LASTEXITCODE -ne 0) { throw "Native MSE append check failed with exit $LASTEXITCODE" }

@@ -577,7 +577,151 @@ class NativeMseNotify final
   HANDLE open_;
 };
 
-HRESULT AttachNativeMseToEngine() {
+
+class NativeBufferNotify final
+    : public RuntimeClass<RuntimeClassFlags<ClassicCom>,
+                          IMFSourceBufferNotify, FtmBase> {
+ public:
+  NativeBufferNotify() : updated_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+
+  ~NativeBufferNotify() override {
+    if (updated_)
+      CloseHandle(updated_);
+  }
+
+  void STDMETHODCALLTYPE OnUpdateStart() override {}
+  void STDMETHODCALLTYPE OnAbort() override {
+    result_.store(HRESULT_FROM_WIN32(ERROR_CANCELLED));
+  }
+  void STDMETHODCALLTYPE OnError(HRESULT hr) override { result_.store(hr); }
+  void STDMETHODCALLTYPE OnUpdate() override {}
+  void STDMETHODCALLTYPE OnUpdateEnd() override { SetEvent(updated_); }
+
+  bool valid() const { return updated_ != nullptr; }
+
+  HRESULT Append(IMFSourceBuffer* buffer, IStream* input, DWORD size) {
+    std::vector<BYTE> bytes(size);
+    ULONG count = 0;
+    const HRESULT read_result = input->Read(bytes.data(), size, &count);
+    if (FAILED(read_result))
+      return read_result;
+    if (count != size)
+      return HRESULT_FROM_WIN32(ERROR_HANDLE_EOF);
+    ResetEvent(updated_);
+    result_.store(S_OK);
+    const HRESULT hr = buffer->Append(bytes.data(), size);
+    if (FAILED(hr))
+      return hr;
+    if (WaitForSingleObject(updated_, 5000) != WAIT_OBJECT_0)
+      return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+    return result_.load();
+  }
+
+ private:
+  HANDLE updated_;
+  std::atomic<HRESULT> result_{S_OK};
+};
+
+HRESULT AddNativeBuffer(IMFMediaSourceExtension* mse, const wchar_t* mime,
+                        NativeBufferNotify* notify, IMFSourceBuffer** buffer) {
+  BSTR type = SysAllocString(mime);
+  if (!type)
+    return E_OUTOFMEMORY;
+  const HRESULT hr = mse->AddSourceBuffer(
+      type, static_cast<IMFSourceBufferNotify*>(notify), buffer);
+  SysFreeString(type);
+  return hr;
+}
+
+HRESULT ReadBufferedEnd(IMFSourceBuffer* buffer, double* end) {
+  ComPtr<IMFMediaTimeRange> ranges;
+  const HRESULT hr = buffer->GetBuffered(&ranges);
+  if (FAILED(hr))
+    return hr;
+  if (!ranges || ranges->GetLength() != 1)
+    return E_UNEXPECTED;
+  return ranges->GetEnd(0, end);
+}
+
+HRESULT AppendNativeMseTracks(IMFMediaSourceExtension* mse,
+                             const wchar_t* video_path,
+                             const wchar_t* audio_path) {
+  auto video_notify = Make<NativeBufferNotify>();
+  auto audio_notify = Make<NativeBufferNotify>();
+  if (!video_notify || !video_notify->valid() || !audio_notify ||
+      !audio_notify->valid()) {
+    return E_OUTOFMEMORY;
+  }
+  ComPtr<IMFSourceBuffer> video;
+  HRESULT hr = CheckResult("Create the H.264 source buffer",
+                           AddNativeBuffer(mse, L"video/mp4; codecs=\"avc1.64000a\"",
+                                           video_notify.Get(), &video));
+  if (FAILED(hr))
+    return hr;
+  ComPtr<IMFSourceBuffer> audio;
+  hr = CheckResult("Create the AAC source buffer",
+                   AddNativeBuffer(mse, L"audio/mp4; codecs=\"mp4a.40.2\"",
+                                   audio_notify.Get(), &audio));
+  if (FAILED(hr))
+    return hr;
+
+  ComPtr<IStream> video_input;
+  hr = CreateMemoryStream(video_path, &video_input);
+  if (FAILED(hr))
+    return hr;
+  STATSTG video_info{};
+  hr = video_input->Stat(&video_info, STATFLAG_NONAME);
+  if (FAILED(hr))
+    return hr;
+  const DWORD video_size = static_cast<DWORD>(video_info.cbSize.QuadPart);
+  if (video_size <= kSecondFragmentOffset)
+    return E_INVALIDARG;
+
+  ComPtr<IStream> audio_input;
+  hr = CreateMemoryStream(audio_path, &audio_input);
+  if (FAILED(hr))
+    return hr;
+  STATSTG audio_info{};
+  hr = audio_input->Stat(&audio_info, STATFLAG_NONAME);
+  if (FAILED(hr))
+    return hr;
+  hr = CheckResult("Append a separate AAC fragmented MP4",
+                   audio_notify->Append(audio.Get(), audio_input.Get(),
+                                        static_cast<DWORD>(audio_info.cbSize.QuadPart)));
+  if (FAILED(hr))
+    return hr;
+
+  hr = CheckResult("Append the H.264 initialization and first fragment",
+                   video_notify->Append(video.Get(), video_input.Get(),
+                                        kSecondFragmentOffset));
+  if (FAILED(hr))
+    return hr;
+  double first_end = 0;
+  hr = ReadBufferedEnd(video.Get(), &first_end);
+  if (FAILED(hr))
+    return hr;
+  hr = CheckResult("Append the remaining H.264 fragments",
+                   video_notify->Append(video.Get(), video_input.Get(),
+                                        video_size - kSecondFragmentOffset));
+  if (FAILED(hr))
+    return hr;
+  double last_end = 0;
+  hr = ReadBufferedEnd(video.Get(), &last_end);
+  if (FAILED(hr))
+    return hr;
+  double audio_end = 0;
+  hr = ReadBufferedEnd(audio.Get(), &audio_end);
+  if (FAILED(hr))
+    return hr;
+  std::printf("Video buffered end changed from %.2f to %.2f; audio buffered end %.2f\n",
+              first_end, last_end, audio_end);
+  if (first_end < 0.95 || first_end > 1.05 || last_end < 2.95 || audio_end < 0.9)
+    return E_UNEXPECTED;
+  return mse->SetEndOfStream(MF_MSE_ERROR_NOERROR);
+}
+
+HRESULT AttachNativeMseToEngine(const wchar_t* video = nullptr,
+                                const wchar_t* audio = nullptr) {
   ComPtr<IMFMediaEngineClassFactoryEx> factory;
   HRESULT hr = CoCreateInstance(CLSID_MFMediaEngineClassFactory, nullptr,
                                 CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
@@ -648,6 +792,13 @@ HRESULT AttachNativeMseToEngine() {
         hr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
         break;
     }
+  }
+  if (SUCCEEDED(hr) && video && audio) {
+    hr = AppendNativeMseTracks(mse.Get(), video, audio);
+    if (SUCCEEDED(hr))
+      hr = WaitForVideoMetadata(engine.Get(), *engine_notify.Get());
+    if (SUCCEEDED(hr) && (!engine->HasVideo() || !engine->HasAudio()))
+      hr = E_UNEXPECTED;
   }
   engine->Shutdown();
   return hr;
@@ -879,7 +1030,9 @@ int wmain(int argc, wchar_t** argv) {
                           std::wcscmp(argv[1], L"--aggregate-sources") == 0);
   const bool shared_file =
       argc == 4 && std::wcscmp(argv[1], L"--append-shared-file") == 0;
-  if (argc != 2 && argc != 3 && !aggregate && !shared_file)
+  const bool native_mse_tracks =
+      argc == 4 && std::wcscmp(argv[1], L"--append-native-mse") == 0;
+  if (argc != 2 && argc != 3 && !aggregate && !shared_file && !native_mse_tracks)
     return 2;
   HRESULT hr = CheckResult("Initialize COM",
                            CoInitializeEx(nullptr, COINIT_MULTITHREADED));
@@ -887,7 +1040,10 @@ int wmain(int argc, wchar_t** argv) {
     return 1;
   hr = CheckResult("Start Media Foundation", MFStartup(MF_VERSION));
   if (SUCCEEDED(hr)) {
-    if (shared_file) {
+    if (native_mse_tracks) {
+      hr = CheckResult("Append independent H.264 and AAC tracks to native MSE",
+                       AttachNativeMseToEngine(argv[2], argv[3]));
+    } else if (shared_file) {
       hr = CheckResult("Read fragments from a growing file",
                        ReadSharedFileFragments(argv[2], argv[3]));
     } else if (aggregate) {
