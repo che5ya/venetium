@@ -105,6 +105,15 @@ class StagedReadStream final
   STDMETHODIMP Seek(LARGE_INTEGER offset, DWORD origin,
                     ULARGE_INTEGER* position) override {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (origin == STREAM_SEEK_END &&
+        WaitForSingleObject(data_ready_, 0) == WAIT_TIMEOUT) {
+      if (length_ == StreamLength::kUnknown)
+        return MF_E_BYTESTREAM_UNKNOWN_LENGTH;
+      if (length_ == StreamLength::kGrowing) {
+        offset.QuadPart += static_cast<LONGLONG>(initial_bytes_);
+        origin = STREAM_SEEK_SET;
+      }
+    }
     return source_->Seek(offset, origin, position);
   }
 
@@ -298,14 +307,13 @@ HRESULT ResolveMp4Source(IMFSourceResolver* resolver,
 
 // This generated clear-video fixture has six frames and three fragments.
 // Expose its initialization segment and first fragment before the other two.
-HRESULT ReadAppendedFragments(const wchar_t* filename) {
+HRESULT ReadAppendedFragments(const wchar_t* filename, StreamLength length) {
   ComPtr<IStream> memory;
   HRESULT hr = CreateMemoryStream(filename, &memory);
   if (FAILED(hr))
     return hr;
   constexpr ULONGLONG kSecondFragmentOffset = 1579;
-  auto staged = Make<StagedReadStream>(std::move(memory),
-                                     StreamLength::kGrowing,
+  auto staged = Make<StagedReadStream>(std::move(memory), length,
                                      kSecondFragmentOffset);
   if (!staged || !staged->valid())
     return E_OUTOFMEMORY;
@@ -362,7 +370,10 @@ HRESULT ReadAppendedFragments(const wchar_t* filename) {
     if (timestamp == 0 && !staged->delayed_read())
       read_initial_fragment_before_append = true;
     if (timestamp >= 20'000'000 && staged->delayed_read() && samples >= 5) {
-      return read_initial_fragment_before_append ? S_OK : E_UNEXPECTED;
+      return length == StreamLength::kFixed ||
+                     read_initial_fragment_before_append
+                 ? S_OK
+                 : E_UNEXPECTED;
     }
   }
   return MF_E_END_OF_STREAM;
@@ -700,9 +711,13 @@ int wmain(int argc, wchar_t** argv) {
       hr = OpenByteStream(argv[2], nullptr, StreamLength::kUnknown);
       if (hr == MF_E_BYTESTREAM_UNKNOWN_LENGTH)
         hr = S_OK;
+    } else if (argc == 3 &&
+               std::wcscmp(argv[1], L"--known-length-fragments") == 0) {
+      hr = CheckResult("Read delayed fragments with the final length known",
+                       ReadAppendedFragments(argv[2], StreamLength::kFixed));
     } else if (argc == 3 && std::wcscmp(argv[1], L"--append-fragments") == 0) {
       hr = CheckResult("Read samples from both the initial and appended fragments",
-                       ReadAppendedFragments(argv[2]));
+                       ReadAppendedFragments(argv[2], StreamLength::kGrowing));
     } else if (argc == 3 && std::wcscmp(argv[1], L"--growing-length") == 0) {
       hr = OpenByteStream(argv[2], nullptr, StreamLength::kGrowing);
     } else {

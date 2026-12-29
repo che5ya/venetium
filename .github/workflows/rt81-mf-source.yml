@@ -75,6 +75,15 @@ jobs:
           & ./rt81-mf-bytestream.exe '--growing-length' $video
           if ($LASTEXITCODE -ne 0) { throw "Growing byte length check failed with exit $LASTEXITCODE" }
 
+      - name: Read the delayed fragments from a fixed-length stream
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          Set-Location -LiteralPath $env:RUNNER_TEMP
+          $video = Join-Path $env:GITHUB_WORKSPACE 'deps/rt81-test-fragments.mp4'
+          & ./rt81-mf-bytestream.exe '--known-length-fragments' $video
+          if ($LASTEXITCODE -ne 0) { throw "Fixed-length fragments check failed with exit $LASTEXITCODE" }
+
       - name: Read the first fragment before appending the remaining fragments
         if: ${{ !cancelled() }}
         shell: pwsh
