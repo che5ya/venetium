@@ -92,3 +92,12 @@ jobs:
           $video = Join-Path $env:GITHUB_WORKSPACE 'deps/rt81-test-fragments.mp4'
           & ./rt81-mf-bytestream.exe '--append-fragments' $video
           if ($LASTEXITCODE -ne 0) { throw "Fragment append check failed with exit $LASTEXITCODE" }
+
+      - name: Append fragments through a native byte stream with write sharing
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          Set-Location -LiteralPath $env:RUNNER_TEMP
+          $video = Join-Path $env:GITHUB_WORKSPACE 'deps/rt81-test-fragments.mp4'
+          & ./rt81-mf-bytestream.exe '--append-shared-file' $video (Join-Path $env:RUNNER_TEMP 'rt81-test-appended.mp4')
+          if ($LASTEXITCODE -ne 0) { throw "Write-sharing byte stream check failed with exit $LASTEXITCODE" }

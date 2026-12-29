@@ -15,6 +15,7 @@
 #include <cwchar>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <mutex>
 #include <thread>
@@ -305,24 +306,14 @@ HRESULT ResolveMp4Source(IMFSourceResolver* resolver,
 }
 
 
-// This generated clear-video fixture has six frames and three fragments.
-// Expose its initialization segment and first fragment before the other two.
-HRESULT ReadAppendedFragments(const wchar_t* filename, StreamLength length) {
-  ComPtr<IStream> memory;
-  HRESULT hr = CreateMemoryStream(filename, &memory);
-  if (FAILED(hr))
-    return hr;
-  constexpr ULONGLONG kSecondFragmentOffset = 1579;
-  auto staged = Make<StagedReadStream>(std::move(memory), length,
-                                     kSecondFragmentOffset);
-  if (!staged || !staged->valid())
-    return E_OUTOFMEMORY;
-  std::jthread producer([staged] { staged->ReleaseRemainingData(); });
+constexpr DWORD kSecondFragmentOffset = 1579;
 
-  ComPtr<IMFByteStream> bytes;
-  hr = MFCreateMFByteStreamOnStream(staged.Get(), &bytes);
-  if (FAILED(hr))
-    return hr;
+HRESULT ReadFragmentSamples(
+    IMFByteStream* bytes,
+    const std::function<bool()>& additional_bytes_available,
+    const std::function<HRESULT()>& on_first_sample,
+    bool require_append_after_first_sample) {
+  HRESULT hr = S_OK;
   ComPtr<IMFSourceResolver> resolver;
   hr = MFCreateSourceResolver(&resolver);
   if (FAILED(hr))
@@ -331,7 +322,7 @@ HRESULT ReadAppendedFragments(const wchar_t* filename, StreamLength length) {
   ComPtr<IUnknown> object;
   hr = CheckResult("Resolve the growing fragmented MP4 source",
                    resolver->CreateObjectFromByteStream(
-                       bytes.Get(), L"rt81-test-fragments.mp4",
+                       bytes, L"rt81-test-fragments.mp4",
                        MF_RESOLUTION_MEDIASOURCE, nullptr, &type, &object));
   if (FAILED(hr))
     return hr;
@@ -365,18 +356,111 @@ HRESULT ReadAppendedFragments(const wchar_t* filename, StreamLength length) {
     if (!sample)
       continue;
     ++samples;
-    std::printf("Video sample at %lld (100 ns); requested later bytes: %s\n",
-                timestamp, staged->delayed_read() ? "yes" : "no");
-    if (timestamp == 0 && !staged->delayed_read())
+    std::printf("Video sample at %lld (100 ns); later bytes available: %s\n",
+                timestamp, additional_bytes_available() ? "yes" : "no");
+    if (timestamp == 0 && !additional_bytes_available()) {
       read_initial_fragment_before_append = true;
-    if (timestamp >= 20'000'000 && staged->delayed_read() && samples >= 5) {
-      return length == StreamLength::kFixed ||
+      hr = on_first_sample();
+      if (FAILED(hr))
+        return hr;
+    }
+    if (timestamp >= 20'000'000 && additional_bytes_available() &&
+        samples >= 5) {
+      return !require_append_after_first_sample ||
                      read_initial_fragment_before_append
                  ? S_OK
                  : E_UNEXPECTED;
     }
   }
   return MF_E_END_OF_STREAM;
+}
+
+// This generated clear-video fixture has six frames and three fragments.
+// Expose its initialization segment and first fragment before the other two.
+HRESULT ReadAppendedFragments(const wchar_t* filename, StreamLength length) {
+  ComPtr<IStream> memory;
+  HRESULT hr = CreateMemoryStream(filename, &memory);
+  if (FAILED(hr))
+    return hr;
+  auto staged = Make<StagedReadStream>(std::move(memory), length,
+                                     kSecondFragmentOffset);
+  if (!staged || !staged->valid())
+    return E_OUTOFMEMORY;
+  std::jthread producer([staged] { staged->ReleaseRemainingData(); });
+
+  ComPtr<IMFByteStream> bytes;
+  hr = MFCreateMFByteStreamOnStream(staged.Get(), &bytes);
+  if (FAILED(hr))
+    return hr;
+  return ReadFragmentSamples(
+      bytes.Get(), [staged] { return staged->delayed_read(); },
+      [] { return S_OK; }, length == StreamLength::kGrowing);
+}
+
+HRESULT ReadSharedFileFragments(const wchar_t* filename,
+                                const wchar_t* temporary_path) {
+  std::ifstream file(std::filesystem::path(filename),
+                     std::ios::binary | std::ios::ate);
+  if (!file)
+    return HRESULT_FROM_WIN32(ERROR_OPEN_FAILED);
+  const std::streamoff size = file.tellg();
+  if (size <= static_cast<std::streamoff>(kSecondFragmentOffset) ||
+      size > static_cast<std::streamoff>((std::numeric_limits<DWORD>::max)())) {
+    return E_INVALIDARG;
+  }
+  std::vector<BYTE> contents(static_cast<size_t>(size));
+  if (!file.seekg(0).read(reinterpret_cast<char*>(contents.data()), size))
+    return HRESULT_FROM_WIN32(ERROR_READ_FAULT);
+
+  HANDLE writer = CreateFileW(temporary_path, GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                              CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (writer == INVALID_HANDLE_VALUE)
+    return HRESULT_FROM_WIN32(GetLastError());
+  auto append = [writer](const BYTE* input, DWORD count) {
+    DWORD written = 0;
+    if (!WriteFile(writer, input, count, &written, nullptr))
+      return HRESULT_FROM_WIN32(GetLastError());
+    if (written != count)
+      return HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
+    if (!FlushFileBuffers(writer))
+      return HRESULT_FROM_WIN32(GetLastError());
+    return S_OK;
+  };
+
+  HRESULT hr = append(contents.data(), kSecondFragmentOffset);
+  ComPtr<IMFByteStream> bytes;
+  if (SUCCEEDED(hr)) {
+    hr = CheckResult("Open the fragment file with write sharing",
+                     MFCreateFile(MF_ACCESSMODE_READ, MF_OPENMODE_FAIL_IF_NOT_EXIST,
+                                  MF_FILEFLAGS_ALLOW_WRITE_SHARING, temporary_path,
+                                  &bytes));
+  }
+  if (SUCCEEDED(hr)) {
+    DWORD capabilities = 0;
+    hr = bytes->GetCapabilities(&capabilities);
+    if (SUCCEEDED(hr) && !(capabilities & MFBYTESTREAM_SHARE_WRITE))
+      hr = E_UNEXPECTED;
+    std::printf("Native byte stream capabilities: 0x%08lX\n", capabilities);
+  }
+  if (SUCCEEDED(hr)) {
+    bool appended = false;
+    hr = ReadFragmentSamples(
+        bytes.Get(), [&appended] { return appended; },
+        [&] {
+          const HRESULT append_result =
+              append(contents.data() + kSecondFragmentOffset,
+                     static_cast<DWORD>(size) - kSecondFragmentOffset);
+          appended = SUCCEEDED(append_result);
+          return CheckResult("Append the remaining MP4 fragments", append_result);
+        },
+        true);
+  }
+  if (bytes)
+    bytes->Close();
+  CloseHandle(writer);
+  DeleteFileW(temporary_path);
+  return hr;
 }
 
 HRESULT CheckAudioVideoTracks(IMFMediaSource* source) {
@@ -695,7 +779,9 @@ int wmain(int argc, wchar_t** argv) {
   const bool aggregate = expect_protected ||
                          (argc == 4 &&
                           std::wcscmp(argv[1], L"--aggregate-sources") == 0);
-  if (argc != 2 && argc != 3 && !aggregate)
+  const bool shared_file =
+      argc == 4 && std::wcscmp(argv[1], L"--append-shared-file") == 0;
+  if (argc != 2 && argc != 3 && !aggregate && !shared_file)
     return 2;
   HRESULT hr = CheckResult("Initialize COM",
                            CoInitializeEx(nullptr, COINIT_MULTITHREADED));
@@ -703,7 +789,10 @@ int wmain(int argc, wchar_t** argv) {
     return 1;
   hr = CheckResult("Start Media Foundation", MFStartup(MF_VERSION));
   if (SUCCEEDED(hr)) {
-    if (aggregate) {
+    if (shared_file) {
+      hr = CheckResult("Read fragments from a growing file",
+                       ReadSharedFileFragments(argv[2], argv[3]));
+    } else if (aggregate) {
       hr = CheckNativeAggregate(argv[2], argv[3], expect_protected);
     } else if (argc == 2 && std::wcscmp(argv[1], L"--key-factories") == 0) {
       hr = ProbeKeyFactories();
