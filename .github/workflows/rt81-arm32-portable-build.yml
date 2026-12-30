@@ -10,11 +10,16 @@ on:
       - deps/rt81-assemble-without-sccache.patch
       - deps/rt81-eigen-arm32-intrinsics.patch
       - deps/check-rt81-ninja-inputs.py
+      - deps/rt81-compiler-cache.ps1
       - args/out-arm-rt21.gn
       - package/portable.py
 
 permissions:
   contents: read
+
+concurrency:
+  group: rt81-arm32-browser-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   arm32-browser:
@@ -37,17 +42,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           # Reserve time at the end of a six-hour job to save compilation results.
           "RT81_BUILD_DEADLINE=$([DateTimeOffset]::UtcNow.AddMinutes(305).ToUnixTimeSeconds())" >> $env:GITHUB_ENV
-          "SCCACHE_DIR=$env:RUNNER_TEMP/rt81-sccache" >> $env:GITHUB_ENV
-          'SCCACHE_CACHE_SIZE=6G' >> $env:GITHUB_ENV
-          $name = 'sccache-v0.23.0-x86_64-pc-windows-msvc'
-          $zip = Join-Path $env:RUNNER_TEMP "$name.zip"
-          Invoke-WebRequest -Uri "https://github.com/mozilla/sccache/releases/download/v0.23.0/$name.zip" -OutFile $zip
-          $expected = '7c206a459043cedd80071427ab405001db4dc839fef9eb39989f24246d3d201e'
-          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $expected) {
-            throw 'Unexpected sccache SHA-256'
-          }
-          Expand-Archive -LiteralPath $zip -DestinationPath $env:RUNNER_TEMP
-          (Join-Path $env:RUNNER_TEMP $name) >> $env:GITHUB_PATH
+          ./deps/rt81-compiler-cache.ps1 -Phase Install
 
       - name: Restore the browser compiler cache
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -55,6 +50,10 @@ jobs:
           path: ${{ runner.temp }}/rt81-sccache
           key: rt81-full-v1-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: rt81-full-v1-${{ runner.os }}-
+
+      - name: Activate the restored compiler cache
+        shell: pwsh
+        run: ./deps/rt81-compiler-cache.ps1 -Phase Activate
 
       - name: Synchronize pinned Chromium and Windows build tools
         shell: pwsh
@@ -139,7 +138,8 @@ jobs:
           $process = Start-Process -FilePath $env:ComSpec -ArgumentList '/d', '/c', $command -NoNewWindow -PassThru
           if (!$process.WaitForExit([int]($remaining * 1000))) {
             taskkill /PID $process.Id /T /F
-            throw 'The runner time budget expired. A retry can restore the compiler cache.'
+            if (!$process.WaitForExit(30000)) { throw 'The Chromium build could not be stopped' }
+            throw 'The build time budget expired. The cache snapshot runs next.'
           }
           if ($process.ExitCode -ne 0) { throw "Chromium browser target failed (exit $($process.ExitCode))" }
 
@@ -151,21 +151,30 @@ jobs:
             "Verified Windows Thumb-2 object $object"
           }
 
-      - name: Stop the compiler cache server
+      - name: Stop sccache and snapshot completed compilations
+        id: checkpoint
         if: ${{ !cancelled() && steps.browser.outcome != 'skipped' }}
         shell: pwsh
-        run: |
-          sccache --show-stats
-          sccache --stop-server
+        run: ./deps/rt81-compiler-cache.ps1 -Phase Snapshot
 
       - name: Save the browser compiler cache
-        if: ${{ !cancelled() && steps.browser.outcome != 'skipped' }}
+        if: ${{ !cancelled() && steps.checkpoint.outputs.available == 'true' }}
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ runner.temp }}/rt81-sccache
           key: rt81-full-v1-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
 
+      - name: Verify the compiler checkpoint can be restored
+        if: ${{ !cancelled() && steps.checkpoint.outputs.available == 'true' }}
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/rt81-sccache
+          key: rt81-full-v1-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          lookup-only: true
+          fail-on-cache-miss: true
+
       - name: Verify the ARM32 portable package
+        if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
