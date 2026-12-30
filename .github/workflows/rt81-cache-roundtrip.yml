@@ -1,0 +1,71 @@
+name: Verify the RT 8.1 Windows compiler cache checkpoint
+
+on:
+  push:
+    branches: [codex/rt81-cache-roundtrip]
+
+permissions:
+  contents: read
+
+jobs:
+  save:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+      - name: Install sccache
+        shell: pwsh
+        run: ./deps/rt81-compiler-cache.ps1 -Phase Install
+      - name: Compile the cache probe
+        shell: pwsh
+        run: ./deps/test-rt81-cache-probe.ps1 -Expected miss
+      - name: End the build at a short deadline
+        id: cutoff
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $process = Start-Process -FilePath $env:ComSpec -ArgumentList '/d', '/c', 'ping -n 20 127.0.0.1' -NoNewWindow -PassThru
+          if ($process.WaitForExit(500)) { throw 'The deadline did not interrupt a running process' }
+          taskkill /PID $process.Id /T /F
+          if (!$process.WaitForExit(30000)) { throw 'The timed-out process did not exit' }
+          'interrupted=true' >> $env:GITHUB_OUTPUT
+          throw 'Simulated build deadline'
+      - name: Checkpoint the interrupted build
+        if: ${{ !cancelled() && steps.cutoff.outcome == 'failure' }}
+        id: snapshot
+        shell: pwsh
+        run: |
+          if ('${{ steps.cutoff.outputs.interrupted }}' -ne 'true') { throw 'The deadline test failed' }
+          ./deps/rt81-compiler-cache.ps1 -Phase Snapshot
+      - name: Archive the compiler checkpoint
+        if: steps.snapshot.outputs.available == 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/rt81-sccache
+          key: rt81-cache-roundtrip-${{ github.run_id }}-${{ github.run_attempt }}
+
+  restore:
+    needs: save
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+      - name: Install sccache
+        shell: pwsh
+        run: ./deps/rt81-compiler-cache.ps1 -Phase Install
+      - name: Restore the compiler checkpoint on a fresh runner
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/rt81-sccache
+          key: rt81-cache-roundtrip-${{ github.run_id }}-${{ github.run_attempt }}
+          fail-on-cache-miss: true
+      - name: Activate the restored checkpoint
+        shell: pwsh
+        run: ./deps/rt81-compiler-cache.ps1 -Phase Activate
+      - name: Verify the new runner reuses the compiled object
+        shell: pwsh
+        run: ./deps/test-rt81-cache-probe.ps1 -Expected hit
