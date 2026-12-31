@@ -9,6 +9,9 @@ on:
       resume_from:
         type: string
         default: ''
+      native_mse_check:
+        type: boolean
+        default: false
       last_segment:
         type: boolean
         default: false
@@ -32,6 +35,7 @@ jobs:
       DEPOT_TOOLS_UPDATE: '0'
       DEPOT_TOOLS_WIN_TOOLCHAIN: '0'
       GYP_MSVS_VERSION: '2022'
+      RT81_NATIVE_MSE_CHECK: ${{ inputs.native_mse_check }}
       CHROMIUM_COMMIT: a432ac4385eeea1fffb88bb8785f778918a1a322
       DEPOT_TOOLS_COMMIT: f16280dcfa3b87960a46ddd57f019f0f6a66c683
     steps:
@@ -108,7 +112,31 @@ jobs:
         shell: pwsh
         run: ./deps/prepare-rt81-arm32-browser.ps1
 
+      - name: Compile and verify the native Media Foundation objects
+        if: inputs.native_mse_check
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Location -LiteralPath $env:CHROMIUM_SRC
+          $ninja = Join-Path $env:CHROMIUM_SRC 'third_party/ninja/ninja.exe'
+          $objects = & $ninja -C $env:CHROMIUM_OUT -t targets all |
+            Select-String -Pattern '^(obj/[^:]+/(?:media_foundation_native_mse|media_foundation_cdm|cdm_context)\.obj):' |
+            ForEach-Object { $_.Matches[0].Groups[1].Value }
+          if ($LASTEXITCODE -ne 0 -or $objects.Count -ne 3) {
+            throw "Expected three native Media Foundation object targets, found $($objects -join ', ')"
+          }
+          & autoninja -C $env:CHROMIUM_OUT @objects
+          if ($LASTEXITCODE -ne 0) { throw 'Native Media Foundation object compilation failed' }
+          foreach ($object in $objects) {
+            $headers = & $env:VENETIUM_LLVM_READOBJ --file-headers "$env:CHROMIUM_OUT/$object"
+            if ($LASTEXITCODE -ne 0 -or ($headers -join "`n") -notmatch 'Machine: IMAGE_FILE_MACHINE_ARMNT') {
+              throw "Expected an ARMNT object for $object"
+            }
+            "Verified Windows Thumb-2 object $object"
+          }
+
       - name: Check declared inputs for the full browser target
+        if: '!inputs.native_mse_check'
         shell: pwsh
         run: |
           $ninja = Join-Path $env:CHROMIUM_SRC 'third_party/ninja/ninja.exe'
@@ -117,6 +145,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'The Chromium build is missing declared inputs' }
 
       - name: Build the Chromium browser
+        if: '!inputs.native_mse_check'
         id: browser
         shell: pwsh
         run: |

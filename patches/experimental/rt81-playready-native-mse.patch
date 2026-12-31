@@ -1,0 +1,471 @@
+diff --git a/media/base/cdm_context.cc b/media/base/cdm_context.cc
+--- a/media/base/cdm_context.cc
++++ b/media/base/cdm_context.cc
+@@ -39,6 +39,10 @@
+ CdmContext::GetMediaFoundationCdmProxy() {
+   return nullptr;
+ }
++
++HRESULT CdmContext::BindLegacyMediaFoundationKeys(IMFMediaEngine* engine) {
++  return E_NOINTERFACE;
++}
+ #endif
+ 
+ #if BUILDFLAG(IS_ANDROID)
+diff --git a/media/base/cdm_context.h b/media/base/cdm_context.h
+--- a/media/base/cdm_context.h
++++ b/media/base/cdm_context.h
+@@ -16,6 +16,8 @@
+ 
+ #if BUILDFLAG(IS_WIN)
+ #include "media/base/win/media_foundation_cdm_proxy.h"
++
++struct IMFMediaEngine;
+ #endif
+ 
+ #if BUILDFLAG(IS_CHROMEOS)
+@@ -106,6 +108,11 @@
+   // use in a Media Foundation rendering pipeline. Returns nullptr if the CDM is
+   // in an invalid state or if MediaFoundationCdmProxy is not available.
+   virtual scoped_refptr<MediaFoundationCdmProxy> GetMediaFoundationCdmProxy();
++
++  // Binds the OS keys owned by a legacy PlayReady CDM to its protected engine.
++  // Called on the CDM service sequence with a CdmContextRef held by the
++  // renderer service. A CDM without legacy keys returns E_NOINTERFACE.
++  virtual HRESULT BindLegacyMediaFoundationKeys(IMFMediaEngine* engine);
+ #endif
+ 
+ #if BUILDFLAG(IS_ANDROID)
+diff --git a/media/cdm/win/media_foundation_cdm.cc b/media/cdm/win/media_foundation_cdm.cc
+--- a/media/cdm/win/media_foundation_cdm.cc
++++ b/media/cdm/win/media_foundation_cdm.cc
+@@ -801,6 +801,19 @@
+   return cdm_proxy_;
+ }
+ 
++HRESULT MediaFoundationCdm::BindLegacyMediaFoundationKeys(
++    IMFMediaEngine* engine) {
++  if (!legacy_keys_) {
++    return E_NOINTERFACE;
++  }
++  if (!engine) {
++    return E_POINTER;
++  }
++  ComPtr<IMFMediaEngineEME> eme;
++  RETURN_IF_FAILED(engine->QueryInterface(IID_PPV_ARGS(&eme)));
++  return eme->SetMediaKeys(legacy_keys_.Get());
++}
++
+ bool MediaFoundationCdm::OnSessionId(
+     int session_token,
+     std::unique_ptr<NewSessionCdmPromise> promise,
+diff --git a/media/cdm/win/media_foundation_cdm.h b/media/cdm/win/media_foundation_cdm.h
+--- a/media/cdm/win/media_foundation_cdm.h
++++ b/media/cdm/win/media_foundation_cdm.h
+@@ -125,6 +125,7 @@
+   // CdmContext implementation.
+   bool RequiresMediaFoundationRenderer() override;
+   scoped_refptr<MediaFoundationCdmProxy> GetMediaFoundationCdmProxy() override;
++  HRESULT BindLegacyMediaFoundationKeys(IMFMediaEngine* engine) override;
+ 
+  private:
+   ~MediaFoundationCdm() override;
+diff --git a/media/renderers/BUILD.gn b/media/renderers/BUILD.gn
+--- a/media/renderers/BUILD.gn
++++ b/media/renderers/BUILD.gn
+@@ -72,6 +72,8 @@
+       "win/media_engine_notify_impl.h",
+       "win/media_foundation_audio_stream.cc",
+       "win/media_foundation_audio_stream.h",
++      "win/media_foundation_native_mse.cc",
++      "win/media_foundation_native_mse.h",
+       "win/media_foundation_protection_manager.cc",
+       "win/media_foundation_protection_manager.h",
+       "win/media_foundation_renderer.cc",
+diff --git a/media/renderers/win/media_foundation_native_mse.cc b/media/renderers/win/media_foundation_native_mse.cc
+new file mode 100644
+--- /dev/null
++++ b/media/renderers/win/media_foundation_native_mse.cc
+@@ -0,0 +1,294 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "media/renderers/win/media_foundation_native_mse.h"
++
++#include <mfapi.h>
++#include <mferror.h>
++
++#include <atomic>
++#include <cmath>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/task/bind_post_task.h"
++#include "base/win/scoped_bstr.h"
++#include "media/base/cdm_context.h"
++#include "media/base/win/mf_helpers.h"
++#include "media/renderers/win/media_engine_extension.h"
++
++namespace media {
++namespace {
++
++using Microsoft::WRL::ClassicCom;
++using Microsoft::WRL::ComPtr;
++using Microsoft::WRL::FtmBase;
++using Microsoft::WRL::Make;
++using Microsoft::WRL::RuntimeClass;
++using Microsoft::WRL::RuntimeClassFlags;
++
++constexpr size_t kMaxSourceBuffers = 8;
++constexpr size_t kMaxAppendBytes = 16 * 1024 * 1024;
++
++class SourceNotify final
++    : public RuntimeClass<RuntimeClassFlags<ClassicCom>,
++                          IMFMediaSourceExtensionNotify,
++                          FtmBase> {
++ public:
++  explicit SourceNotify(base::RepeatingClosure on_open)
++      : on_open_(std::move(on_open)) {}
++
++  void STDMETHODCALLTYPE OnSourceOpen() override { on_open_.Run(); }
++  void STDMETHODCALLTYPE OnSourceEnded() override {}
++  void STDMETHODCALLTYPE OnSourceClose() override {}
++
++ private:
++  const base::RepeatingClosure on_open_;
++};
++
++class BufferNotify final
++    : public RuntimeClass<RuntimeClassFlags<ClassicCom>,
++                          IMFSourceBufferNotify,
++                          FtmBase> {
++ public:
++  explicit BufferNotify(base::RepeatingCallback<void(HRESULT)> on_update_end)
++      : on_update_end_(std::move(on_update_end)) {}
++
++  void STDMETHODCALLTYPE OnUpdateStart() override {}
++  void STDMETHODCALLTYPE OnAbort() override {
++    result_.store(HRESULT_FROM_WIN32(ERROR_CANCELLED));
++  }
++  void STDMETHODCALLTYPE OnError(HRESULT error) override {
++    result_.store(error);
++  }
++  void STDMETHODCALLTYPE OnUpdate() override {}
++  void STDMETHODCALLTYPE OnUpdateEnd() override {
++    on_update_end_.Run(result_.exchange(S_OK));
++  }
++
++ private:
++  const base::RepeatingCallback<void(HRESULT)> on_update_end_;
++  std::atomic<HRESULT> result_{S_OK};
++};
++
++HRESULT ApplyAppendSettings(
++    IMFSourceBuffer* buffer,
++    const MediaFoundationNativeMse::AppendSettings& settings) {
++  if (!std::isfinite(settings.timestamp_offset) ||
++      !std::isfinite(settings.window_start) || settings.window_start < 0 ||
++      !(settings.window_end > settings.window_start)) {
++    return E_INVALIDARG;
++  }
++
++  const MF_MSE_APPEND_MODE mode = settings.sequence_mode
++                                      ? MF_MSE_APPEND_MODE_SEQUENCE
++                                      : MF_MSE_APPEND_MODE_SEGMENTS;
++  ComPtr<IMFSourceBufferAppendMode> append_mode;
++  HRESULT hr = buffer->QueryInterface(IID_PPV_ARGS(&append_mode));
++  if (SUCCEEDED(hr)) {
++    if (append_mode->GetAppendMode() != mode) {
++      RETURN_IF_FAILED(append_mode->SetAppendMode(mode));
++    }
++  } else if (hr != E_NOINTERFACE || settings.sequence_mode) {
++    return hr;
++  }
++  if (buffer->GetTimeStampOffset() != settings.timestamp_offset) {
++    RETURN_IF_FAILED(buffer->SetTimeStampOffset(settings.timestamp_offset));
++  }
++  if (settings.window_end <= buffer->GetAppendWindowStart()) {
++    RETURN_IF_FAILED(buffer->SetAppendWindowStart(settings.window_start));
++    return buffer->SetAppendWindowEnd(settings.window_end);
++  }
++  if (settings.window_end != buffer->GetAppendWindowEnd()) {
++    RETURN_IF_FAILED(buffer->SetAppendWindowEnd(settings.window_end));
++  }
++  if (settings.window_start != buffer->GetAppendWindowStart()) {
++    RETURN_IF_FAILED(buffer->SetAppendWindowStart(settings.window_start));
++  }
++  return S_OK;
++}
++
++}  // namespace
++
++MediaFoundationNativeMse::MediaFoundationNativeMse() = default;
++MediaFoundationNativeMse::~MediaFoundationNativeMse() = default;
++
++HRESULT MediaFoundationNativeMse::Initialize(
++    IMFMediaEngineClassFactory* factory,
++    IMFMediaEngine* engine,
++    MediaEngineExtension* extension,
++    CdmContext& cdm_context,
++    base::OnceClosure opened_cb) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  if (!factory || !engine || !extension || !opened_cb) {
++    return E_INVALIDARG;
++  }
++  if (source_) {
++    return MF_E_INVALIDREQUEST;
++  }
++
++  ComPtr<IMFMediaEngineClassFactoryEx> factory_ex;
++  RETURN_IF_FAILED(factory->QueryInterface(IID_PPV_ARGS(&factory_ex)));
++  auto notify = Make<SourceNotify>(base::BindPostTaskToCurrentDefault(
++      base::BindRepeating(&MediaFoundationNativeMse::OnSourceOpen,
++                          weak_factory_.GetWeakPtr())));
++  if (!notify) {
++    return E_OUTOFMEMORY;
++  }
++  ComPtr<IMFAttributes> attributes;
++  RETURN_IF_FAILED(MFCreateAttributes(&attributes, 1));
++  RETURN_IF_FAILED(attributes->SetUnknown(
++      MF_MSE_CALLBACK,
++      static_cast<IMFMediaSourceExtensionNotify*>(notify.Get())));
++  base::win::ScopedBstr url(L"MFRendererSrc");
++  if (!url.Get()) {
++    return E_OUTOFMEMORY;
++  }
++
++  ComPtr<IMFMediaSourceExtension> source;
++  RETURN_IF_FAILED(factory_ex->CreateMediaSourceExtension(0, attributes.Get(),
++                                                          &source));
++  // Bind the same OS keys used by the frame's CDM before the source can load.
++  RETURN_IF_FAILED(cdm_context.BindLegacyMediaFoundationKeys(engine));
++  RETURN_IF_FAILED(extension->SetMediaSource(source.Get()));
++  const HRESULT hr = engine->SetSource(url.Get());
++  if (FAILED(hr)) {
++    extension->SetMediaSource(nullptr);
++    return hr;
++  }
++  source_ = std::move(source);
++  opened_cb_ = std::move(opened_cb);
++  return S_OK;
++}
++
++HRESULT MediaFoundationNativeMse::AddBuffer(uint32_t id,
++                                            std::wstring_view mime) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  if (!source_ || source_->GetReadyState() != MF_MSE_READY_OPEN) {
++    return MF_E_INVALIDREQUEST;
++  }
++  if (mime.empty() || mime.size() > 512 ||
++      mime.find(L'\0') != std::wstring_view::npos || buffers_.contains(id)) {
++    return E_INVALIDARG;
++  }
++  if (buffers_.size() >= kMaxSourceBuffers) {
++    return HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_QUOTA);
++  }
++  base::win::ScopedBstr type(mime);
++  if (!type.Get()) {
++    return E_OUTOFMEMORY;
++  }
++  auto notify = Make<BufferNotify>(base::BindPostTaskToCurrentDefault(
++      base::BindRepeating(&MediaFoundationNativeMse::OnUpdateEnd,
++                          weak_factory_.GetWeakPtr(), id)));
++  if (!notify) {
++    return E_OUTOFMEMORY;
++  }
++  ComPtr<IMFSourceBuffer> buffer;
++  RETURN_IF_FAILED(source_->AddSourceBuffer(
++      type.Get(), static_cast<IMFSourceBufferNotify*>(notify.Get()), &buffer));
++  buffers_.emplace(id, std::move(buffer));
++  return S_OK;
++}
++
++HRESULT MediaFoundationNativeMse::RemoveBuffer(uint32_t id) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  IMFSourceBuffer* buffer = FindBuffer(id);
++  if (!buffer) {
++    return E_INVALIDARG;
++  }
++  if (update_cb_ && updating_id_ == id) {
++    return MF_E_INVALIDREQUEST;
++  }
++  RETURN_IF_FAILED(source_->RemoveSourceBuffer(buffer));
++  buffers_.erase(id);
++  return S_OK;
++}
++
++HRESULT MediaFoundationNativeMse::AbortBuffer(uint32_t id) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  IMFSourceBuffer* buffer = FindBuffer(id);
++  return buffer ? buffer->Abort() : E_INVALIDARG;
++}
++
++HRESULT MediaFoundationNativeMse::SetDuration(double seconds) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  return source_ && !update_cb_ ? source_->SetDuration(seconds)
++                                : MF_E_INVALIDREQUEST;
++}
++
++HRESULT MediaFoundationNativeMse::EndOfStream(MF_MSE_ERROR error) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  return source_ && !update_cb_ ? source_->SetEndOfStream(error)
++                                : MF_E_INVALIDREQUEST;
++}
++
++HRESULT MediaFoundationNativeMse::Append(uint32_t id,
++                                         const AppendSettings& settings,
++                                         std::vector<uint8_t> bytes,
++                                         OperationCB update_cb) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  IMFSourceBuffer* buffer = FindBuffer(id);
++  if (!buffer || !update_cb || bytes.empty()) {
++    return E_INVALIDARG;
++  }
++  if (update_cb_) {
++    return MF_E_INVALIDREQUEST;
++  }
++  if (bytes.size() > kMaxAppendBytes) {
++    return HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_QUOTA);
++  }
++  RETURN_IF_FAILED(ApplyAppendSettings(buffer, settings));
++  pending_bytes_ = std::move(bytes);
++  const HRESULT hr = buffer->Append(pending_bytes_.data(),
++                                    static_cast<DWORD>(pending_bytes_.size()));
++  if (FAILED(hr)) {
++    pending_bytes_.clear();
++    return hr;
++  }
++  updating_id_ = id;
++  update_cb_ = std::move(update_cb);
++  return S_OK;
++}
++
++HRESULT MediaFoundationNativeMse::Remove(uint32_t id,
++                                         double start,
++                                         double end,
++                                         OperationCB update_cb) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  IMFSourceBuffer* buffer = FindBuffer(id);
++  if (!buffer || !update_cb || !std::isfinite(start) || start < 0 ||
++      !(end > start)) {
++    return E_INVALIDARG;
++  }
++  if (update_cb_) {
++    return MF_E_INVALIDREQUEST;
++  }
++  RETURN_IF_FAILED(buffer->Remove(start, end));
++  updating_id_ = id;
++  update_cb_ = std::move(update_cb);
++  return S_OK;
++}
++
++IMFSourceBuffer* MediaFoundationNativeMse::FindBuffer(uint32_t id) const {
++  const auto found = buffers_.find(id);
++  return found == buffers_.end() ? nullptr : found->second.Get();
++}
++
++void MediaFoundationNativeMse::OnSourceOpen() {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  if (opened_cb_) {
++    std::move(opened_cb_).Run();
++  }
++}
++
++void MediaFoundationNativeMse::OnUpdateEnd(uint32_t id, HRESULT status) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  if (update_cb_ && updating_id_ == id) {
++    pending_bytes_.clear();
++    std::move(update_cb_).Run(status);
++  }
++}
++
++}  // namespace media
+diff --git a/media/renderers/win/media_foundation_native_mse.h b/media/renderers/win/media_foundation_native_mse.h
+new file mode 100644
+--- /dev/null
++++ b/media/renderers/win/media_foundation_native_mse.h
+@@ -0,0 +1,83 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef MEDIA_RENDERERS_WIN_MEDIA_FOUNDATION_NATIVE_MSE_H_
++#define MEDIA_RENDERERS_WIN_MEDIA_FOUNDATION_NATIVE_MSE_H_
++
++#include <mfmediaengine.h>
++#include <wrl.h>
++
++#include <cstdint>
++#include <map>
++#include <string_view>
++#include <vector>
++
++#include "base/functional/callback.h"
++#include "base/memory/weak_ptr.h"
++#include "base/sequence_checker.h"
++
++namespace media {
++
++class CdmContext;
++class MediaEngineExtension;
++
++// Bridges fragmented MP4 input to the protected OS Media Engine. The owner
++// creates a protected engine, binds the frame's CDM through Initialize() and
++// shuts down the engine before destroying this object.
++class MediaFoundationNativeMse {
++ public:
++  using OperationCB = base::OnceCallback<void(HRESULT)>;
++
++  struct AppendSettings {
++    double timestamp_offset;
++    double window_start;
++    double window_end;
++    bool sequence_mode;
++  };
++
++  MediaFoundationNativeMse();
++  MediaFoundationNativeMse(const MediaFoundationNativeMse&) = delete;
++  MediaFoundationNativeMse& operator=(const MediaFoundationNativeMse&) = delete;
++  ~MediaFoundationNativeMse();
++
++  HRESULT Initialize(IMFMediaEngineClassFactory* factory,
++                     IMFMediaEngine* engine,
++                     MediaEngineExtension* extension,
++                     CdmContext& cdm_context,
++                     base::OnceClosure opened_cb);
++
++  HRESULT AddBuffer(uint32_t id, std::wstring_view mime);
++  HRESULT RemoveBuffer(uint32_t id);
++  HRESULT AbortBuffer(uint32_t id);
++  HRESULT SetDuration(double seconds);
++  HRESULT EndOfStream(MF_MSE_ERROR error);
++
++  // One update can be in flight across source buffers. On success the callback
++  // runs after OnUpdateEnd. On a synchronous error the caller receives the
++  // HRESULT directly. The owner must close the receiver at engine shutdown.
++  HRESULT Append(uint32_t id,
++                 const AppendSettings& settings,
++                 std::vector<uint8_t> bytes,
++                 OperationCB update_cb);
++  HRESULT Remove(uint32_t id, double start, double end, OperationCB update_cb);
++
++ private:
++  IMFSourceBuffer* FindBuffer(uint32_t id) const;
++  void OnSourceOpen();
++  void OnUpdateEnd(uint32_t id, HRESULT status);
++
++  Microsoft::WRL::ComPtr<IMFMediaSourceExtension> source_;
++  std::map<uint32_t, Microsoft::WRL::ComPtr<IMFSourceBuffer>> buffers_;
++  base::OnceClosure opened_cb_;
++  std::vector<uint8_t> pending_bytes_;
++  OperationCB update_cb_;
++  uint32_t updating_id_ = 0;
++
++  SEQUENCE_CHECKER(sequence_checker_);
++  base::WeakPtrFactory<MediaFoundationNativeMse> weak_factory_{this};
++};
++
++}  // namespace media
++
++#endif  // MEDIA_RENDERERS_WIN_MEDIA_FOUNDATION_NATIVE_MSE_H_
