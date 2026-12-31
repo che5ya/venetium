@@ -12,12 +12,14 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cwchar>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <limits>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -1133,6 +1135,78 @@ HRESULT OpenByteStream(const wchar_t* filename, const wchar_t* store,
   return hr;
 }
 
+HRESULT PlayInBrowserOwnedTestWindow(const wchar_t* video, const wchar_t* audio) {
+  HWND parent = CreateWindowExW(
+      0, L"STATIC", L"Native MSE playback", WS_OVERLAPPEDWINDOW,
+      CW_USEDEFAULT, CW_USEDEFAULT, 240, 200, nullptr, nullptr,
+      GetModuleHandleW(nullptr), nullptr);
+  if (!parent)
+    return HRESULT_FROM_WIN32(GetLastError());
+
+  const HWND target = CreateWindowExW(
+      0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | WS_DISABLED, 8, 8,
+      128, 128, parent, nullptr, GetModuleHandleW(nullptr), nullptr);
+  if (!target) {
+    const HRESULT hr = HRESULT_FROM_WIN32(GetLastError());
+    DestroyWindow(parent);
+    return hr;
+  }
+  ShowWindow(parent, SW_SHOWNOACTIVATE);
+
+  const HRESULT local_result =
+      AttachNativeMseToEngine(video, audio, false, target);
+  if (FAILED(local_result)) {
+    DestroyWindow(parent);
+    return local_result;
+  }
+
+  wchar_t executable[MAX_PATH];
+  const DWORD length =
+      GetModuleFileNameW(nullptr, executable, static_cast<DWORD>(MAX_PATH));
+  if (!length || length == MAX_PATH) {
+    const HRESULT hr = HRESULT_FROM_WIN32(GetLastError());
+    DestroyWindow(parent);
+    return hr;
+  }
+  std::wstring command = L"\"" + std::wstring(executable) +
+      L"\" --play-external-window-mse \"" + video + L"\" \"" +
+      audio + L"\" " + std::to_wstring(reinterpret_cast<UINT_PTR>(target));
+  STARTUPINFOW startup{};
+  startup.cb = sizeof(startup);
+  PROCESS_INFORMATION process{};
+  if (!CreateProcessW(executable, command.data(), nullptr, nullptr, FALSE, 0,
+                      nullptr, nullptr, &startup, &process)) {
+    const HRESULT hr = HRESULT_FROM_WIN32(GetLastError());
+    DestroyWindow(parent);
+    return hr;
+  }
+  CloseHandle(process.hThread);
+
+  HRESULT hr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+  const ULONGLONG deadline = GetTickCount64() + 35000;
+  while (GetTickCount64() < deadline) {
+    const DWORD wait = MsgWaitForMultipleObjectsEx(
+        1, &process.hProcess, 50, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    if (wait == WAIT_OBJECT_0) {
+      DWORD exit_code = 0;
+      hr = GetExitCodeProcess(process.hProcess, &exit_code) && exit_code == 0
+               ? S_OK
+               : E_FAIL;
+      break;
+    }
+    MSG message;
+    while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+      TranslateMessage(&message);
+      DispatchMessageW(&message);
+    }
+  }
+  if (hr == HRESULT_FROM_WIN32(ERROR_TIMEOUT))
+    TerminateProcess(process.hProcess, 1);
+  CloseHandle(process.hProcess);
+  DestroyWindow(parent);
+  return hr;
+}
+
 int wmain(int argc, wchar_t** argv) {
   const bool expect_protected =
       argc == 4 && std::wcscmp(argv[1], L"--aggregate-protected") == 0;
@@ -1143,12 +1217,15 @@ int wmain(int argc, wchar_t** argv) {
       argc == 4 && std::wcscmp(argv[1], L"--append-shared-file") == 0;
   const bool native_mse_encrypted =
       argc == 4 && std::wcscmp(argv[1], L"--append-encrypted-mse") == 0;
+  const bool external_window =
+      argc == 5 && std::wcscmp(argv[1], L"--play-external-window-mse") == 0;
   const bool windowed_mse =
       argc == 4 && std::wcscmp(argv[1], L"--play-windowed-mse") == 0;
   const bool native_mse_tracks =
       native_mse_encrypted || windowed_mse ||
       (argc == 4 && std::wcscmp(argv[1], L"--append-native-mse") == 0);
-  if (argc != 2 && argc != 3 && !aggregate && !shared_file && !native_mse_tracks)
+  if (argc != 2 && argc != 3 && !aggregate && !shared_file &&
+      !native_mse_tracks && !external_window)
     return 2;
   HRESULT hr = CheckResult("Initialize COM",
                            CoInitializeEx(nullptr, COINIT_MULTITHREADED));
@@ -1157,24 +1234,22 @@ int wmain(int argc, wchar_t** argv) {
   hr = CheckResult("Start Media Foundation", MFStartup(MF_VERSION));
   if (SUCCEEDED(hr)) {
     if (windowed_mse) {
-      HWND parent = CreateWindowExW(0, L"STATIC", L"Native MSE playback",
-                                    WS_OVERLAPPEDWINDOW, CW_USEDEFAULT,
-                                    CW_USEDEFAULT, 240, 200, nullptr, nullptr,
-                                    GetModuleHandleW(nullptr), nullptr);
-      HWND video_window = parent ? CreateWindowExW(
-          0, L"STATIC", L"", WS_CHILD | WS_VISIBLE, 8, 8, 128, 128, parent,
-          nullptr, GetModuleHandleW(nullptr), nullptr) : nullptr;
-      if (video_window) {
-        ShowWindow(parent, SW_SHOWNOACTIVATE);
-        hr = CheckResult("Play native MSE through a child playback window",
-                         AttachNativeMseToEngine(argv[2], argv[3], false,
-                                                 video_window));
+      hr = CheckResult("Play in an OS child window owned by a separate process",
+                       PlayInBrowserOwnedTestWindow(argv[2], argv[3]));
+    } else if (external_window) {
+      wchar_t* end = nullptr;
+      const auto handle = std::wcstoull(argv[4], &end, 10);
+      const HWND window = reinterpret_cast<HWND>(static_cast<UINT_PTR>(handle));
+      DWORD owning_process = 0;
+      if (!end || *end || handle > std::numeric_limits<UINT_PTR>::max() ||
+          !GetWindowThreadProcessId(window, &owning_process) ||
+          owning_process == GetCurrentProcessId()) {
+        hr = E_INVALIDARG;
       } else {
-        hr = CheckResult("Create child playback window",
-                         HRESULT_FROM_WIN32(GetLastError()));
+        hr = CheckResult("Play in child window owned by the test host",
+                         AttachNativeMseToEngine(argv[2], argv[3], false,
+                                                 window));
       }
-      if (parent)
-        DestroyWindow(parent);
     } else if (native_mse_tracks) {
       if (native_mse_encrypted)
         hr = CheckNativeAggregate(argv[2], argv[3], true);
