@@ -137,13 +137,27 @@ jobs:
             'utility_sandbox_delegate_win', 'media_foundation_mojo_media_client',
             'media_foundation_service_broker'
           )
-          $pattern = '^(obj/[^:]+/(?:' + ($objectNames -join '|') + ')\.obj):'
-          $objects = & $ninja -C $env:CHROMIUM_OUT -t targets all |
+          $browserObjectPaths = @{
+            content_browser_client = 'obj/content/public/browser/browser_sources/content_browser_client.obj'
+            service_factory = 'obj/content/browser/browser/service_factory.obj'
+          }
+          $ninjaTargets = & $ninja -C $env:CHROMIUM_OUT -t targets all
+          if ($LASTEXITCODE -ne 0) { throw 'Could not list Ninja targets' }
+          $pattern = '^(?<path>obj/[^:]+/(?<name>' + ($objectNames -join '|') + ')\.obj):'
+          $candidates = $ninjaTargets |
             Select-String -Pattern $pattern |
-            ForEach-Object { $_.Matches[0].Groups[1].Value } |
-            Where-Object { $_ -notlike '*/service_factory.obj' -or $_ -like 'obj/content/browser/*' }
-          if ($LASTEXITCODE -ne 0 -or $objects.Count -ne $objectNames.Count) {
-            throw "Expected $($objectNames.Count) native Media Foundation objects, found $($objects -join ', ')"
+            ForEach-Object { $_.Matches[0] } |
+            Group-Object -AsHashTable -Property { $_.Groups['name'].Value }
+          if (!$candidates) { throw 'Ninja listed no native Media Foundation objects' }
+          $objects = foreach ($name in $objectNames) {
+            $paths = @($candidates[$name] | ForEach-Object { $_.Groups['path'].Value })
+            if ($browserObjectPaths.ContainsKey($name)) {
+              $paths = @($paths | Where-Object { $_ -eq $browserObjectPaths[$name] })
+            }
+            if ($paths.Count -ne 1) {
+              throw "Expected one Ninja target for $name.obj, found $($paths.Count) [$($paths -join ', ')]"
+            }
+            $paths[0]
           }
           & autoninja -C $env:CHROMIUM_OUT -k 0 @objects
           if ($LASTEXITCODE -ne 0) { throw 'Native Media Foundation object compilation failed' }
