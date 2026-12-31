@@ -1,4 +1,4 @@
-name: RT 8.1 ARM32 browser build
+name: RT 8.1 ARM32 PlayReady portable build
 
 on:
   push:
@@ -22,7 +22,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: rt81-arm32-browser-${{ github.ref }}
+  group: rt81-arm32-playready-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
