@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <audioclient.h>
 #include <dxgiformat.h>
 #include <mfapi.h>
 #include <mfcontentdecryptionmodule.h>
@@ -546,6 +547,10 @@ HRESULT CreateMediaEngine(IMFMediaEngineClassFactory* factory,
       return hr;
     hr = attributes->SetUINT64(MF_MEDIA_ENGINE_OPM_HWND,
                                reinterpret_cast<UINT_PTR>(playback_window));
+    if (FAILED(hr))
+      return hr;
+    hr = attributes->SetUINT32(MF_MEDIA_ENGINE_AUDIO_CATEGORY,
+                               AudioCategory_Media);
   } else {
     hr = attributes->SetUINT32(MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT,
                                DXGI_FORMAT_B8G8R8A8_UNORM);
@@ -770,6 +775,14 @@ HRESULT VerifyWindowedPlayback(IMFMediaEngine* engine,
   HRESULT hr = engine->QueryInterface(IID_PPV_ARGS(&engine_ex));
   if (FAILED(hr))
     return hr;
+  hr = CheckResult("Set the default Media Engine playback rate to 1.0",
+                   engine->SetDefaultPlaybackRate(1.0));
+  if (FAILED(hr))
+    return hr;
+  hr = CheckResult("Set the current Media Engine playback rate to 1.0",
+                   engine->SetPlaybackRate(1.0));
+  if (FAILED(hr))
+    return hr;
   hr = CheckResult("Start operating system windowed playback", engine->Play());
   if (FAILED(hr))
     return hr;
@@ -857,6 +870,14 @@ HRESULT AttachNativeMseToEngine(const wchar_t* video = nullptr,
                          playback_window);
   if (FAILED(hr))
     return hr;
+  if (playback_window) {
+    hr = CheckResult("Start loading with the browser's default rate of 0.0",
+                     engine->SetDefaultPlaybackRate(0.0));
+    if (FAILED(hr)) {
+      engine->Shutdown();
+      return hr;
+    }
+  }
   BSTR url = SysAllocString(L"MFRendererSrc");
   if (!url) {
     engine->Shutdown();
