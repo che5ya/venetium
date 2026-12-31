@@ -507,10 +507,26 @@ HRESULT CheckProtectedEnvironment(IMFMediaSource* source) {
   return MFRequireProtectedEnvironment(descriptor.Get());
 }
 
+class LegacyNeedKeyNotify final
+    : public RuntimeClass<RuntimeClassFlags<ClassicCom>,
+                          IMFMediaEngineNeedKeyNotify, FtmBase> {
+ public:
+  void STDMETHODCALLTYPE NeedKey(const BYTE* data, DWORD size) override {
+    if (data && size > 0)
+      size_.store(size);
+  }
+
+  DWORD size() const { return size_.load(); }
+
+ private:
+  std::atomic<DWORD> size_{0};
+};
+
 HRESULT CreateMediaEngine(IMFMediaEngineClassFactory* factory,
                           EngineNotify* notify,
                           IMFMediaEngineExtension* extension,
-                          IMFMediaEngine** engine) {
+                          IMFMediaEngine** engine,
+                          IMFMediaEngineNeedKeyNotify* need_key = nullptr) {
   ComPtr<IMFAttributes> attributes;
   HRESULT hr = MFCreateAttributes(&attributes, 4);
   if (FAILED(hr))
@@ -528,6 +544,11 @@ HRESULT CreateMediaEngine(IMFMediaEngineClassFactory* factory,
     return hr;
   if (extension) {
     hr = attributes->SetUnknown(MF_MEDIA_ENGINE_EXTENSION, extension);
+    if (FAILED(hr))
+      return hr;
+  }
+  if (need_key) {
+    hr = attributes->SetUnknown(MF_MEDIA_ENGINE_NEEDKEY_CALLBACK, need_key);
     if (FAILED(hr))
       return hr;
   }
@@ -607,16 +628,16 @@ class NativeBufferNotify final
   bool valid() const { return updated_ != nullptr; }
 
   HRESULT Append(IMFSourceBuffer* buffer, IStream* input, DWORD size) {
-    std::vector<BYTE> bytes(size);
+    bytes_.resize(size);
     ULONG count = 0;
-    const HRESULT read_result = input->Read(bytes.data(), size, &count);
+    const HRESULT read_result = input->Read(bytes_.data(), size, &count);
     if (FAILED(read_result))
       return read_result;
     if (count != size)
       return HRESULT_FROM_WIN32(ERROR_HANDLE_EOF);
     ResetEvent(updated_);
     result_.store(S_OK);
-    const HRESULT hr = buffer->Append(bytes.data(), size);
+    const HRESULT hr = buffer->Append(bytes_.data(), size);
     if (FAILED(hr))
       return hr;
     if (WaitForSingleObject(updated_, 5000) != WAIT_OBJECT_0)
@@ -627,6 +648,7 @@ class NativeBufferNotify final
  private:
   HANDLE updated_;
   std::atomic<HRESULT> result_{S_OK};
+  std::vector<BYTE> bytes_;
 };
 
 HRESULT AddNativeBuffer(IMFMediaSourceExtension* mse, const wchar_t* mime,
@@ -739,8 +761,11 @@ HRESULT AttachNativeMseToEngine(const wchar_t* video = nullptr,
 
   auto source_notify = Make<NativeMseNotify>();
   auto engine_notify = Make<EngineNotify>();
+  ComPtr<LegacyNeedKeyNotify> need_key;
+  if (encrypted)
+    need_key = Make<LegacyNeedKeyNotify>();
   if (!source_notify || !source_notify->open() || !engine_notify ||
-      !engine_notify->complete()) {
+      !engine_notify->complete() || (encrypted && !need_key)) {
     return E_OUTOFMEMORY;
   }
 
@@ -774,7 +799,8 @@ HRESULT AttachNativeMseToEngine(const wchar_t* video = nullptr,
     return hr;
   ComPtr<IMFMediaEngine> engine;
   hr = CreateMediaEngine(engine_factory.Get(), engine_notify.Get(),
-                         extension.Get(), &engine);
+                         extension.Get(), &engine,
+                         static_cast<IMFMediaEngineNeedKeyNotify*>(need_key.Get()));
   if (FAILED(hr))
     return hr;
   BSTR url = SysAllocString(L"MFRendererSrc");
@@ -805,10 +831,22 @@ HRESULT AttachNativeMseToEngine(const wchar_t* video = nullptr,
   if (SUCCEEDED(hr) && video && audio) {
     // The encrypted fixture has a separate auxiliary encryption table
     // per fragment. Only inspect its queued ranges without acquiring keys.
-    constexpr DWORD kEncryptedSecondFragmentOffset = 1762;
+    constexpr DWORD kEncryptedSecondFragmentOffset = 2346;
     const DWORD second_fragment_offset =
         encrypted ? kEncryptedSecondFragmentOffset : kSecondFragmentOffset;
     hr = AppendNativeMseTracks(mse.Get(), video, audio, second_fragment_offset);
+    if (encrypted) {
+      std::printf("Legacy NeedKey metadata length: %lu\n", need_key->size());
+      if (engine_notify->event() == MF_MEDIA_ENGINE_EVENT_ERROR)
+        CheckResult("Engine status after the encrypted append",
+                    WaitForEngineMetadata(engine.Get(), *engine_notify.Get()));
+      if (need_key->size() > 0 && hr == HRESULT_FROM_WIN32(ERROR_TIMEOUT)) {
+        std::puts("The encrypted append was still pending after NeedKey.");
+        hr = S_OK;
+      } else if (SUCCEEDED(hr) && need_key->size() == 0) {
+        hr = E_UNEXPECTED;
+      }
+    }
     if (SUCCEEDED(hr) && !encrypted)
       hr = WaitForEngineMetadata(engine.Get(), *engine_notify.Get());
     if (SUCCEEDED(hr) && !encrypted) {
