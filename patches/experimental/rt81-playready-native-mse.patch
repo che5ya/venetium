@@ -1593,6 +1593,15 @@ diff --git a/media/cdm/win/media_foundation_cdm_factory.cc b/media/cdm/win/media
  
    static bool s_first_initialize_reported = false;
    if (!s_first_initialize_reported) {
+@@ -204,6 +211,8 @@
+   }
+ 
+   if (FAILED(hr)) {
++    LOG_IF(ERROR, use_legacy) << "Legacy PlayReady CDM initialization failed: "
++                              << PrintHr(hr);
+     base::UmaHistogramSparse(uma_prefix + "Initialize", hr);
+     std::move(bound_cdm_created_cb)
+         .Run(nullptr, CreateCdmStatus::kInitCdmFailed);
 diff --git a/media/cdm/win/media_foundation_cdm_factory.h b/media/cdm/win/media_foundation_cdm_factory.h
 --- a/media/cdm/win/media_foundation_cdm_factory.h
 +++ b/media/cdm/win/media_foundation_cdm_factory.h
@@ -2049,7 +2058,7 @@ diff --git a/media/mojo/clients/win/media_foundation_renderer_client.cc b/media/
  
    client_->OnVideoNaturalSizeChange(natural_size_);
  }
-@@ -270,30 +335,91 @@
+@@ -270,30 +335,92 @@
      return;
    }
  
@@ -2138,6 +2147,7 @@ diff --git a/media/mojo/clients/win/media_foundation_renderer_client.cc b/media/
 +  }
 +  legacy_mse_operation_pending_ = false;
 +  if (FAILED(hresult)) {
++    LOG(ERROR) << "Legacy PlayReady fMP4 operation failed: " << PrintHr(hresult);
 +    PipelineStatus status{PIPELINE_ERROR_COULD_NOT_RENDER,
 +                          "Legacy PlayReady fMP4 operation failed"};
 +    status.WithData("hresult", static_cast<uint32_t>(hresult));
@@ -2948,6 +2958,19 @@ diff --git a/media/renderers/win/media_foundation_renderer.cc b/media/renderers/
  }
  
  void MediaFoundationRenderer::OnPlaybackEnded() {
+@@ -1753,7 +1827,11 @@
+       "MediaFoundationRenderer error: " + GetErrorReasonString(reason) + " (" +
+       PrintHr(hresult) + ")";
+ 
+-  DLOG(ERROR) << error;
++  if (UsesNativeMediaSource()) {
++    LOG(ERROR) << error;
++  } else {
++    DLOG(ERROR) << error;
++  }
+ 
+   // Report to MediaLog so the error will show up in media internals and
+   // MediaError.message.
 diff --git a/media/renderers/win/media_foundation_renderer.h b/media/renderers/win/media_foundation_renderer.h
 --- a/media/renderers/win/media_foundation_renderer.h
 +++ b/media/renderers/win/media_foundation_renderer.h
@@ -3158,6 +3181,22 @@ diff --git a/third_party/blink/renderer/platform/media/web_media_player_impl.cc 
  void WebMediaPlayerImpl::SetLatencyHint(double seconds) {
    DVLOG(1) << __func__ << "(" << seconds << ")";
    DCHECK(main_task_runner_->BelongsToCurrentThread());
+@@ -3169,6 +3175,15 @@
+ void WebMediaPlayerImpl::UpdatePlayState() {
+   DCHECK(main_task_runner_->BelongsToCurrentThread());
+   bool can_auto_suspend = !disable_pipeline_auto_suspend_;
++#if BUILDFLAG(IS_WIN)
++  auto* cdm_context_ref = cdm_context_ref_.get();
++  if (cdm_context_ref &&
++      cdm_context_ref->GetCdmContext()->RequiresNativeMediaFoundationSource()) {
++    // Suspension destroys the renderer. A new Media Engine cannot reopen the
++    // native source with the fragments that the previous engine consumed.
++    can_auto_suspend = false;
++  }
++#endif  // BUILDFLAG(IS_WIN)
+   // For streaming videos, we only allow suspending at the very beginning of the
+   // video, and only if we know the length of the video. (If we don't know
+   // the length, it might be a dynamically generated video, and suspending
 diff --git a/third_party/blink/renderer/platform/media/web_media_player_impl.h b/third_party/blink/renderer/platform/media/web_media_player_impl.h
 --- a/third_party/blink/renderer/platform/media/web_media_player_impl.h
 +++ b/third_party/blink/renderer/platform/media/web_media_player_impl.h
