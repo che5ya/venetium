@@ -5,12 +5,14 @@ on:
     branches: [codex/rt81-arm32-portable-build]
     paths:
       - .github/workflows/rt81-arm32-portable-build.yml
+      - .github/workflows/rt81-arm32-portable-job.yml
       - deps/rt81-ci-overlay.tar.gz
       - deps/prepare-rt81-arm32-browser.ps1
       - deps/rt81-assemble-without-sccache.patch
       - deps/rt81-eigen-arm32-intrinsics.patch
       - deps/check-rt81-ninja-inputs.py
       - deps/rt81-compiler-cache.ps1
+      - deps/rt81-build-with-deadline.py
       - args/out-arm-rt21.gn
       - package/portable.py
 
@@ -22,170 +24,64 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  arm32-browser:
-    runs-on: windows-2022
-    timeout-minutes: 360
-    env:
-      DEPOT_TOOLS_UPDATE: '0'
-      DEPOT_TOOLS_WIN_TOOLCHAIN: '0'
-      GYP_MSVS_VERSION: '2022'
-      CHROMIUM_COMMIT: a432ac4385eeea1fffb88bb8785f778918a1a322
-      DEPOT_TOOLS_COMMIT: f16280dcfa3b87960a46ddd57f019f0f6a66c683
-    steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
-        with:
-          persist-credentials: false
+  pass-1:
+    uses: ./.github/workflows/rt81-arm32-portable-job.yml
+    with:
+      segment: 1
 
-      - name: Set up the compiler cache
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          # Reserve time at the end of a six-hour job to save compilation results.
-          "RT81_BUILD_DEADLINE=$([DateTimeOffset]::UtcNow.AddMinutes(305).ToUnixTimeSeconds())" >> $env:GITHUB_ENV
-          ./deps/rt81-compiler-cache.ps1 -Phase Install
+  pass-2:
+    needs: pass-1
+    if: needs.pass-1.outputs.resume_key != ''
+    uses: ./.github/workflows/rt81-arm32-portable-job.yml
+    with:
+      segment: 2
+      resume_from: ${{ needs.pass-1.outputs.resume_key }}
 
-      - name: Restore the browser compiler cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: ${{ runner.temp }}/rt81-sccache
-          key: rt81-full-v1-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: rt81-full-v1-${{ runner.os }}-
+  pass-3:
+    needs: pass-2
+    if: needs.pass-2.outputs.resume_key != ''
+    uses: ./.github/workflows/rt81-arm32-portable-job.yml
+    with:
+      segment: 3
+      resume_from: ${{ needs.pass-2.outputs.resume_key }}
 
-      - name: Activate the restored compiler cache
-        shell: pwsh
-        run: ./deps/rt81-compiler-cache.ps1 -Phase Activate
+  pass-4:
+    needs: pass-3
+    if: needs.pass-3.outputs.resume_key != ''
+    uses: ./.github/workflows/rt81-arm32-portable-job.yml
+    with:
+      segment: 4
+      resume_from: ${{ needs.pass-3.outputs.resume_key }}
 
-      - name: Synchronize pinned Chromium and Windows build tools
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          function Invoke-Native([scriptblock] $Command) {
-            & $Command
-            if ($LASTEXITCODE -ne 0) { throw "Exit ${LASTEXITCODE}: $Command" }
-          }
+  pass-5:
+    needs: pass-4
+    if: needs.pass-4.outputs.resume_key != ''
+    uses: ./.github/workflows/rt81-arm32-portable-job.yml
+    with:
+      segment: 5
+      resume_from: ${{ needs.pass-4.outputs.resume_key }}
 
-          $root = Join-Path $env:RUNNER_TEMP 'c'
-          $depot = Join-Path $root 'depot_tools'
-          $src = Join-Path $root 'src'
-          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-          $env:vs2022_install = & $vswhere -version '[17.0,18.0)' -latest -products '*' -property installationPath
-          if (-not $env:vs2022_install) { throw 'Visual Studio 2022 was not found' }
-          "vs2022_install=$env:vs2022_install" >> $env:GITHUB_ENV
-          "CHROMIUM_SRC=$src" >> $env:GITHUB_ENV
+  pass-6:
+    needs: pass-5
+    if: needs.pass-5.outputs.resume_key != ''
+    uses: ./.github/workflows/rt81-arm32-portable-job.yml
+    with:
+      segment: 6
+      resume_from: ${{ needs.pass-5.outputs.resume_key }}
 
-          New-Item -ItemType Directory -Path $depot, $src | Out-Null
-          Invoke-Native { git config --global core.longpaths true }
-          Invoke-Native { git config --global core.autocrlf false }
-          Invoke-Native { git -C $depot init }
-          Invoke-Native { git -C $depot fetch --depth=1 https://chromium.googlesource.com/chromium/tools/depot_tools.git $env:DEPOT_TOOLS_COMMIT }
-          Invoke-Native { git -C $depot checkout --detach FETCH_HEAD }
-          $env:Path = "$depot;$env:Path"
-          $depot >> $env:GITHUB_PATH
-          # Bootstrap the pinned tools without running their automatic Git update.
-          Invoke-Native { & "$depot\bootstrap\win_tools.bat" }
-          if (-not (Test-Path -LiteralPath "$depot\python3_bin_reldir.txt")) {
-            throw 'depot_tools Windows bootstrap did not install its Python launcher'
-          }
+  pass-7:
+    needs: pass-6
+    if: needs.pass-6.outputs.resume_key != ''
+    uses: ./.github/workflows/rt81-arm32-portable-job.yml
+    with:
+      segment: 7
+      resume_from: ${{ needs.pass-6.outputs.resume_key }}
 
-          $remote = 'https://github.com/chromium/chromium.git'
-          Invoke-Native { git -C $src init }
-          Invoke-Native { git -C $src remote add origin $remote }
-          Invoke-Native { git -C $src fetch --depth=1 origin $env:CHROMIUM_COMMIT }
-          Invoke-Native { git -C $src checkout --detach FETCH_HEAD }
-          Set-Location $root
-          Invoke-Native { gclient config --name src $remote }
-          Invoke-Native { gclient sync --no-history --revision "src@$env:CHROMIUM_COMMIT" }
-          $commit = git -C $src rev-parse HEAD
-          if ($LASTEXITCODE -ne 0 -or $commit -ne $env:CHROMIUM_COMMIT) {
-            throw 'Unexpected synchronized Chromium commit'
-          }
-
-      - name: Apply the patches and generate the Thumb-2 browser build files
-        shell: pwsh
-        run: ./deps/prepare-rt81-arm32-browser.ps1
-
-      - name: Check declared inputs for the full browser target
-        shell: pwsh
-        run: |
-          $ninja = Join-Path $env:CHROMIUM_SRC 'third_party/ninja/ninja.exe'
-          $out = Join-Path $env:CHROMIUM_SRC $env:CHROMIUM_OUT
-          python3 ./deps/check-rt81-ninja-inputs.py $ninja $out
-          if ($LASTEXITCODE -ne 0) { throw 'The Chromium build is missing declared inputs' }
-
-      - name: Build the Chromium browser
-        id: browser
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          Set-Location -LiteralPath $env:CHROMIUM_SRC
-          $drive = Get-PSDrive -Name (Get-Item -LiteralPath .).PSDrive.Name
-          "Free space before build: {0:N1} GiB" -f ($drive.Free / 1GB)
-          $env:NINJA_STATUS = '[%f/%t @ %es] '
-          sccache --start-server
-          if ($LASTEXITCODE -ne 0) { throw 'sccache did not start' }
-          $objects = @(
-            'obj/third_party/webrtc/common_audio/third_party/spl_sqrt_floor/spl_sqrt_floor/spl_sqrt_floor_arm.obj',
-            'obj/third_party/tflite/tflite_kernels/add.obj',
-            'obj/third_party/tflite/tflite_kernels/arg_min_max.obj'
-          )
-          $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-          $remaining = [int64]$env:RT81_BUILD_DEADLINE - $now
-          if ($remaining -le 0) { throw 'The build time budget expired during setup' }
-          # Build the regression targets first and keep going on independent
-          # targets, recording as many failures as the runner budget allows.
-          $targets = ($objects + 'chrome') -join ' '
-          $command = "autoninja -C $env:CHROMIUM_OUT -k 0 $targets"
-          $process = Start-Process -FilePath $env:ComSpec -ArgumentList '/d', '/c', $command -NoNewWindow -PassThru
-          if (!$process.WaitForExit([int]($remaining * 1000))) {
-            taskkill /PID $process.Id /T /F
-            if (!$process.WaitForExit(30000)) { throw 'The Chromium build could not be stopped' }
-            throw 'The build time budget expired. The cache snapshot runs next.'
-          }
-          if ($process.ExitCode -ne 0) { throw "Chromium browser target failed (exit $($process.ExitCode))" }
-
-          foreach ($object in $objects) {
-            $headers = & $env:VENETIUM_LLVM_READOBJ --file-headers "$env:CHROMIUM_OUT/$object"
-            if ($LASTEXITCODE -ne 0 -or ($headers -join "`n") -notmatch 'Machine: IMAGE_FILE_MACHINE_ARMNT') {
-              throw "Expected a Windows Thumb-2 object for $object"
-            }
-            "Verified Windows Thumb-2 object $object"
-          }
-
-      - name: Stop sccache and snapshot completed compilations
-        id: checkpoint
-        if: ${{ !cancelled() && steps.browser.outcome != 'skipped' }}
-        shell: pwsh
-        run: ./deps/rt81-compiler-cache.ps1 -Phase Snapshot
-
-      - name: Save the browser compiler cache
-        if: ${{ !cancelled() && steps.checkpoint.outputs.available == 'true' }}
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: ${{ runner.temp }}/rt81-sccache
-          key: rt81-full-v1-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
-
-      - name: Verify the compiler checkpoint can be restored
-        if: ${{ !cancelled() && steps.checkpoint.outputs.available == 'true' }}
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: ${{ runner.temp }}/rt81-sccache
-          key: rt81-full-v1-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
-          lookup-only: true
-          fail-on-cache-miss: true
-
-      - name: Verify the ARM32 portable package
-        if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $out = Join-Path $env:CHROMIUM_SRC $env:CHROMIUM_OUT
-          $env:VENETIUM_CHROMIUM_SRC = $env:CHROMIUM_SRC
-          $env:VENETIUM_GN = Join-Path $env:CHROMIUM_SRC 'buildtools/win/gn.exe'
-          $env:WINDOWSSDKDIR = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits/10/'
-          $zip = Join-Path $env:RUNNER_TEMP 'venetium-rt81-arm32-build-check.zip'
-          ./installer/build-set-icon.ps1 -OutDir $out
-          python ./package/portable.py zip $out arm32 $zip
-          if ($LASTEXITCODE -ne 0) { throw 'ARM32 portable packaging failed' }
-          python -m zipfile --test $zip
-          if ($LASTEXITCODE -ne 0) { throw 'The ZIP integrity check failed' }
-          'ARM32 browser ZIP passed structural checks. The PlayReady playback integration is still pending.' >> $env:GITHUB_STEP_SUMMARY
+  pass-8:
+    needs: pass-7
+    if: needs.pass-7.outputs.resume_key != ''
+    uses: ./.github/workflows/rt81-arm32-portable-job.yml
+    with:
+      segment: 8
+      resume_from: ${{ needs.pass-7.outputs.resume_key }}
+      last_segment: true
