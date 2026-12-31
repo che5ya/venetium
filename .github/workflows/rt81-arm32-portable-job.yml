@@ -130,16 +130,22 @@ jobs:
             'key_system_support_update', 'media_factory', 'demuxer_manager',
             'mf_feature_checks', 'media_foundation_cdm_factory',
             'media_foundation_service', 'media_video_visibility_tracker',
-            'html_video_element', 'web_media_player_impl'
+            'html_video_element', 'web_media_player_impl',
+            'cdm_document_service_impl', 'chrome_content_browser_client',
+            'content_browser_client', 'service_factory', 'service_process_host',
+            'service_process_host_impl', 'utility_process_host',
+            'utility_sandbox_delegate_win', 'media_foundation_mojo_media_client',
+            'media_foundation_service_broker'
           )
           $pattern = '^(obj/[^:]+/(?:' + ($objectNames -join '|') + ')\.obj):'
           $objects = & $ninja -C $env:CHROMIUM_OUT -t targets all |
             Select-String -Pattern $pattern |
-            ForEach-Object { $_.Matches[0].Groups[1].Value }
+            ForEach-Object { $_.Matches[0].Groups[1].Value } |
+            Where-Object { $_ -notlike '*/service_factory.obj' -or $_ -like 'obj/content/browser/*' }
           if ($LASTEXITCODE -ne 0 -or $objects.Count -ne $objectNames.Count) {
             throw "Expected $($objectNames.Count) native Media Foundation objects, found $($objects -join ', ')"
           }
-          & autoninja -C $env:CHROMIUM_OUT @objects
+          & autoninja -C $env:CHROMIUM_OUT -k 0 @objects
           if ($LASTEXITCODE -ne 0) { throw 'Native Media Foundation object compilation failed' }
           foreach ($object in $objects) {
             $headers = & $env:VENETIUM_LLVM_READOBJ --file-headers "$env:CHROMIUM_OUT/$object"
