@@ -132,13 +132,18 @@ jobs:
             'obj/third_party/tflite/tflite_kernels/add.obj',
             'obj/third_party/tflite/tflite_kernels/arg_min_max.obj'
           )
+          $featureObjects = @(
+            'obj/media/base/base/mf_feature_checks.obj',
+            'clang_x86_v8_arm/obj/media/base/base/mf_feature_checks.obj'
+          )
           $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
           $remaining = [int64]$env:RT81_BUILD_DEADLINE - $now
           if ($remaining -le 0) { throw 'The build time budget expired during setup' }
-          # Build the regression targets first and keep going on independent
-          # targets, recording as many failures as the runner budget allows.
+          # Check the PlayReady feature guard in both Chromium toolchains before
+          # running the full build, which keeps going on independent targets.
+          $featureTargets = $featureObjects -join ' '
           $targets = ($objects + 'chrome') -join ' '
-          $command = "autoninja -C $env:CHROMIUM_OUT -k 0 $targets"
+          $command = "call autoninja -C $env:CHROMIUM_OUT -k 0 $featureTargets && autoninja -C $env:CHROMIUM_OUT -k 0 $targets"
           python3 "$env:GITHUB_WORKSPACE/deps/rt81-build-with-deadline.py" $remaining $env:ComSpec /d /c $command
           if ($LASTEXITCODE -eq 124) {
             'deadline=true' >> $env:GITHUB_OUTPUT

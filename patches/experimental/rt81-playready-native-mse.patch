@@ -1329,7 +1329,7 @@ diff --git a/media/base/media_resource.h b/media/base/media_resource.h
 diff --git a/media/base/win/mf_feature_checks.cc b/media/base/win/mf_feature_checks.cc
 --- a/media/base/win/mf_feature_checks.cc
 +++ b/media/base/win/mf_feature_checks.cc
-@@ -4,12 +4,27 @@
+@@ -4,6 +4,7 @@
  
  #include "media/base/win/mf_feature_checks.h"
  
@@ -1337,14 +1337,17 @@ diff --git a/media/base/win/mf_feature_checks.cc b/media/base/win/mf_feature_che
  #include "base/logging.h"
  #include "base/win/windows_version.h"
  #include "build/build_config.h"
- #include "media/base/media_switches.h"
+@@ -11,6 +12,23 @@
  
  namespace media {
+ 
++#if defined(ARCH_CPU_ARMEL)
 +namespace {
 +
 +BASE_FEATURE(kLegacyPlayReadyOnWinRT, base::FEATURE_DISABLED_BY_DEFAULT);
 +
 +}  // namespace
++#endif  // defined(ARCH_CPU_ARMEL)
 +
 +bool SupportLegacyPlayReadyOnWinRT() {
 +#if defined(ARCH_CPU_ARMEL)
@@ -1354,9 +1357,10 @@ diff --git a/media/base/win/mf_feature_checks.cc b/media/base/win/mf_feature_che
 +  return false;
 +#endif
 +}
- 
++
  bool SupportMediaFoundationPlayback() {
    return SupportMediaFoundationClearPlayback() ||
+          SupportMediaFoundationEncryptedPlayback();
 diff --git a/media/base/win/mf_feature_checks.h b/media/base/win/mf_feature_checks.h
 --- a/media/base/win/mf_feature_checks.h
 +++ b/media/base/win/mf_feature_checks.h
