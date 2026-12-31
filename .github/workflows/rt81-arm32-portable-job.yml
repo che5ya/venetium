@@ -192,7 +192,8 @@ jobs:
             throw 'The build is incomplete. The saved checkpoint is ready for the next workflow attempt.'
           }
 
-      - name: Verify the ARM32 portable package
+      - name: Create and verify the ARM32 PlayReady portable package
+        id: portable
         if: ${{ !cancelled() && steps.browser.outcome == 'success' && steps.browser.outputs.deadline != 'true' }}
         shell: pwsh
         run: |
@@ -201,10 +202,25 @@ jobs:
           $env:VENETIUM_CHROMIUM_SRC = $env:CHROMIUM_SRC
           $env:VENETIUM_GN = Join-Path $env:CHROMIUM_SRC 'buildtools/win/gn.exe'
           $env:WINDOWSSDKDIR = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits/10/'
-          $zip = Join-Path $env:RUNNER_TEMP 'venetium-rt81-arm32-build-check.zip'
+          $zip = Join-Path $env:RUNNER_TEMP 'venetium-rt81-arm32-playready.zip'
           ./installer/build-set-icon.ps1 -OutDir $out
-          python ./package/portable.py zip $out arm32 $zip
+          python ./package/portable.py zip $out arm32 $zip --rt81-playready-launcher
           if ($LASTEXITCODE -ne 0) { throw 'ARM32 portable packaging failed' }
           python -m zipfile --test $zip
           if ($LASTEXITCODE -ne 0) { throw 'The ZIP integrity check failed' }
-          'ARM32 browser ZIP passed structural checks. The PlayReady playback integration is still pending.' >> $env:GITHUB_STEP_SUMMARY
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash *$(Split-Path -Leaf $zip)" | Set-Content "$zip.sha256" -Encoding ascii
+          "The integrated ARM32 PlayReady ZIP passed executable architecture and archive integrity checks." >> $env:GITHUB_STEP_SUMMARY
+          "SHA-256: $hash" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Upload the verified portable archive and checksum
+        if: steps.portable.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: venetium-rt81-arm32-playready
+          path: |
+            ${{ runner.temp }}/venetium-rt81-arm32-playready.zip
+            ${{ runner.temp }}/venetium-rt81-arm32-playready.zip.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14

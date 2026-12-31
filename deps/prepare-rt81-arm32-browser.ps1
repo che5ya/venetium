@@ -36,6 +36,9 @@ $assemblyPatch = Join-Path $repo 'deps/rt81-assemble-without-sccache.patch'
 Invoke-Native { git -C $src apply --whitespace=error $assemblyPatch }
 $eigenPatch = Join-Path $repo 'deps/rt81-eigen-arm32-intrinsics.patch'
 Invoke-Native { git -C "$src/third_party/eigen3/src" apply --whitespace=error $eigenPatch }
+
+$nativeMsePatch = Join-Path $repo 'patches/experimental/rt81-playready-native-mse.patch'
+Invoke-Native { git -C $src apply --whitespace=error $nativeMsePatch }
 Invoke-Native { git -C $src diff --exit-code HEAD -- chrome/browser/os_crypt components/os_crypt crypto }
 foreach ($entry in (Import-Csv -LiteralPath "$overlay/inputs.csv")) {
     $inputPath = Join-Path "$overlay/files" $entry.file

@@ -9,6 +9,7 @@ Venetium run so far used); the installer's %(VersionDir)s split is not used (chr
 
   python portable.py set   <out-dir> <arch-label> <report.tsv>          -> the resolved set + findings (no zip)
   python portable.py zip   <out-dir> <arch-label> <zip> [--kit <dir>]   -> the zip (root folder = zip name without .zip)
+  --rt81-playready-launcher on an ARM32 ZIP adds the PlayReady test launcher.
   python portable.py extras <out-dir> <tsv>                             -> Venetium 0074's extra files, for the installer
 Exit 3 if a SwiftShader file would be packaged for arch 'arm32' (the 0021/0025 SwiftShader-off gate)."""
 import configparser, fnmatch, glob, hashlib, json, os, re, subprocess, sys, zipfile
@@ -176,6 +177,9 @@ def main():
                              if path in ("venetium.exe", "chrome.dll") and pe_machine != "ARMNT"]
             if wrong_machine:
                 raise SystemExit(f"REFUSING: expected ARMNT binaries for ARM32: {', '.join(wrong_machine)}")
+        include_playready_launcher = "--rt81-playready-launcher" in sys.argv
+        if include_playready_launcher and arch != "arm32":
+            raise SystemExit("REFUSING: the RT 8.1 PlayReady launcher requires ARM32")
         kit = sys.argv[sys.argv.index("--kit") + 1] if "--kit" in sys.argv else None
         root = os.path.splitext(os.path.basename(zpath))[0]
         if os.path.exists(zpath):
@@ -211,6 +215,9 @@ def main():
                 raise SystemExit(f"REFUSING: {len(bad)} kit files do not match kit\\MANIFEST.tsv: {bad[:10]}")
             print(f"kit: {len(kit_files)} files, all match MANIFEST.tsv; build.js = {facts}")
         extras = venetium_extras(out_dir)
+        if include_playready_launcher:
+            launcher = os.path.join(os.path.dirname(__file__), "start-rt81-playready.cmd")
+            extras.append((launcher, "Start PlayReady.cmd"))
         n = 0
         with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
             for r in rows:
