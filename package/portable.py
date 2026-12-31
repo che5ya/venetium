@@ -12,7 +12,7 @@ Venetium run so far used); the installer's %(VersionDir)s split is not used (chr
   --rt81-playready-launcher on an ARM32 ZIP adds the PlayReady test launcher.
   python portable.py extras <out-dir> <tsv>                             -> Venetium 0074's extra files, for the installer
 Exit 3 if a SwiftShader file would be packaged for arch 'arm32' (the 0021/0025 SwiftShader-off gate)."""
-import configparser, fnmatch, glob, hashlib, json, os, re, subprocess, sys, zipfile
+import configparser, fnmatch, glob, hashlib, json, mmap, os, re, subprocess, sys, zipfile
 
 SRC = os.path.abspath(os.environ.get("VENETIUM_CHROMIUM_SRC", r"F:\cr\src"))
 RELEASE = os.path.join(SRC, "chrome", "installer", "mini_installer", "chrome.release")
@@ -180,6 +180,11 @@ def main():
         include_playready_launcher = "--rt81-playready-launcher" in sys.argv
         if include_playready_launcher and arch != "arm32":
             raise SystemExit("REFUSING: the RT 8.1 PlayReady launcher requires ARM32")
+        if include_playready_launcher:
+            with open(os.path.join(out_dir, "chrome.dll"), "rb") as browser_dll:
+                with mmap.mmap(browser_dll.fileno(), 0, access=mmap.ACCESS_READ) as binary:
+                    if binary.find(b"LegacyPlayReadyOnWinRT\0") == -1:
+                        raise SystemExit("REFUSING: chrome.dll does not contain the RT 8.1 PlayReady feature")
         kit = sys.argv[sys.argv.index("--kit") + 1] if "--kit" in sys.argv else None
         root = os.path.splitext(os.path.basename(zpath))[0]
         if os.path.exists(zpath):
