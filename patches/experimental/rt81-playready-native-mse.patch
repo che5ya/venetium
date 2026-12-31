@@ -1,3 +1,112 @@
+diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -100,6 +100,9 @@
+ #include "chrome/browser/language_detection/language_detection_model_service_factory.h"
+ #include "chrome/browser/lifetime/browser_shutdown.h"
+ #include "chrome/browser/loader/keep_alive_request_tracker.h"
++#if BUILDFLAG(IS_WIN)
++#include "chrome/browser/media/cdm_document_service_impl.h"
++#endif
+ #include "chrome/browser/media/audio_service_util.h"
+ #include "chrome/browser/media/autoplay_policy_status_observer.h"
+ #include "chrome/browser/media/media_engagement_service.h"
+@@ -2202,6 +2205,15 @@
+   return name;
+ }
+ 
++#if BUILDFLAG(IS_WIN)
++void ChromeContentBrowserClient::PrepareLegacyPlayReadyStorage(
++    content::RenderFrameHost& frame,
++    base::OnceCallback<void(base::FilePath)> callback) {
++  CdmDocumentServiceImpl::PrepareLegacyPlayReadyStorage(frame,
++                                                       std::move(callback));
++}
++#endif  // BUILDFLAG(IS_WIN)
++
+ void ChromeContentBrowserClient::OverrideURLLoaderFactoryParams(
+     content::BrowserContext* browser_context,
+     const url::Origin& origin,
+diff --git a/chrome/browser/chrome_content_browser_client.h b/chrome/browser/chrome_content_browser_client.h
+--- a/chrome/browser/chrome_content_browser_client.h
++++ b/chrome/browser/chrome_content_browser_client.h
+@@ -229,6 +229,11 @@
+   std::string GetSiteDisplayNameForCdmProcess(
+       content::BrowserContext* browser_context,
+       const GURL& site_url) override;
++#if BUILDFLAG(IS_WIN)
++  void PrepareLegacyPlayReadyStorage(
++      content::RenderFrameHost& frame,
++      base::OnceCallback<void(base::FilePath)> callback) override;
++#endif  // BUILDFLAG(IS_WIN)
+   void OverrideURLLoaderFactoryParams(
+       content::BrowserContext* browser_context,
+       const url::Origin& origin,
+diff --git a/chrome/browser/media/cdm_document_service_impl.cc b/chrome/browser/media/cdm_document_service_impl.cc
+--- a/chrome/browser/media/cdm_document_service_impl.cc
++++ b/chrome/browser/media/cdm_document_service_impl.cc
+@@ -49,6 +49,9 @@
+ #include "chrome/browser/media/media_foundation_service_monitor.h"
+ #include "content/public/browser/site_instance.h"
+ #include "media/cdm/media_foundation_cdm_data.h"
++#include "media/base/key_system_names.h"
++#include "media/base/win/mf_feature_checks.h"
++#include "media/cdm/cdm_paths.h"
+ #include "media/cdm/win/media_foundation_cdm.h"
+ #include "sandbox/policy/win/lpac_capability.h"
+ #endif  // BUILDFLAG(IS_WIN)
+@@ -345,6 +348,38 @@
+ #endif  // BUILDFLAG(IS_CHROMEOS)
+ 
+ #if BUILDFLAG(IS_WIN)
++// static
++void CdmDocumentServiceImpl::PrepareLegacyPlayReadyStorage(
++    content::RenderFrameHost& frame,
++    base::OnceCallback<void(base::FilePath)> callback) {
++  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++  Profile* profile = Profile::FromBrowserContext(frame.GetBrowserContext());
++  const auto& origin = frame.GetLastCommittedOrigin();
++  if (!media::SupportLegacyPlayReadyOnWinRT() || !profile ||
++      profile->IsOffTheRecord() || origin.opaque()) {
++    std::move(callback).Run(base::FilePath());
++    return;
++  }
++
++  auto prefs = CdmPrefServiceHelper::GetCdmPrefData(profile->GetPrefs(), origin);
++  if (!prefs) {
++    std::move(callback).Run(base::FilePath());
++    return;
++  }
++  auto path = media::GetCdmStorePath(
++      GetCdmStorePathRootForProfile(profile->GetPath()), prefs->origin_id(),
++      media::kLegacyPlayReadyKeySystem);
++  base::ThreadPool::PostTaskAndReplyWithResult(
++      FROM_HERE, {base::TaskPriority::USER_VISIBLE, base::MayBlock()},
++      base::BindOnce(
++          [](const base::FilePath& directory) {
++            return base::CreateDirectory(directory) ? directory
++                                                    : base::FilePath();
++          },
++          std::move(path)),
++      std::move(callback));
++}
++
+ void CdmDocumentServiceImpl::GetMediaFoundationCdmData(
+     GetMediaFoundationCdmDataCallback callback) {
+   const url::Origin cdm_origin = origin();
+diff --git a/chrome/browser/media/cdm_document_service_impl.h b/chrome/browser/media/cdm_document_service_impl.h
+--- a/chrome/browser/media/cdm_document_service_impl.h
++++ b/chrome/browser/media/cdm_document_service_impl.h
+@@ -45,6 +45,9 @@
+   void IsVerifiedAccessEnabled(IsVerifiedAccessEnabledCallback callback) final;
+ #endif  // BUILDFLAG(IS_CHROMEOS)
+ #if BUILDFLAG(IS_WIN)
++  static void PrepareLegacyPlayReadyStorage(
++      content::RenderFrameHost& frame,
++      base::OnceCallback<void(base::FilePath)> callback);
+   void GetMediaFoundationCdmData(
+       GetMediaFoundationCdmDataCallback callback) final;
+   void SetCdmClientToken(const std::vector<uint8_t>& client_token) final;
 diff --git a/chrome/common/media/cdm_registration.cc b/chrome/common/media/cdm_registration.cc
 --- a/chrome/common/media/cdm_registration.cc
 +++ b/chrome/common/media/cdm_registration.cc
@@ -360,6 +469,18 @@ diff --git a/content/browser/media/key_system_support_win.cc b/content/browser/m
      DVLOG(1) << "MediaFoundationCdm not available!";
      std::move(cdm_capability_cb)
          .Run(base::unexpected(
+@@ -76,8 +80,9 @@
+   }
+ 
+   // CDM capability is global, use a generic BrowserContext and Site to query.
+-  auto& mf_service =
+-      GetMediaFoundationService(cdm_type, nullptr, GURL(), cdm_path);
++  auto& mf_service = GetMediaFoundationService(
++      cdm_type, nullptr, GURL(), cdm_path,
++      is_legacy ? std::optional(base::FilePath()) : std::nullopt);
+   mf_service.IsKeySystemSupported(
+       key_system,
+       mojo::WrapCallbackWithDefaultInvokeIfNotRun(
 diff --git a/content/browser/media/media_interface_proxy.cc b/content/browser/media/media_interface_proxy.cc
 --- a/content/browser/media/media_interface_proxy.cc
 +++ b/content/browser/media/media_interface_proxy.cc
@@ -403,7 +524,7 @@ diff --git a/content/browser/media/media_interface_proxy.cc b/content/browser/me
  #include "ui/display/screen.h"
  #endif  // BUILDFLAG(IS_WIN)
  
-@@ -147,6 +148,37 @@
+@@ -147,15 +148,48 @@
    return *remote->get();
  }
  
@@ -441,7 +562,20 @@ diff --git a/content/browser/media/media_interface_proxy.cc b/content/browser/me
  class FrameInterfaceFactoryImpl : public media::mojom::FrameInterfaceFactory,
                                    public WebContentsObserver {
   public:
-@@ -264,6 +296,28 @@
+   FrameInterfaceFactoryImpl(RenderFrameHost* render_frame_host,
+-                            const media::CdmType& cdm_type)
++                            const media::CdmType& cdm_type,
++                            bool allow_legacy_playback_window)
+       : WebContentsObserver(
+             WebContents::FromRenderFrameHost(render_frame_host)),
+         render_frame_host_(render_frame_host),
+-        cdm_type_(cdm_type) {}
++        cdm_type_(cdm_type),
++        allow_legacy_playback_window_(allow_legacy_playback_window) {}
+ 
+   // media::mojom::FrameInterfaceFactory implementation:
+ 
+@@ -264,6 +298,29 @@
      std::move(callback).Run(
          base::win::HandleToUint32(window ? window->hwnd() : nullptr));
    }
@@ -450,7 +584,8 @@ diff --git a/content/browser/media/media_interface_proxy.cc b/content/browser/me
 +      mojo::PendingReceiver<media::mojom::LegacyMediaPlaybackWindow> receiver,
 +      CreateLegacyMediaPlaybackWindowCallback callback) override {
 +#if defined(ARCH_CPU_ARMEL)
-+    if (media::SupportLegacyPlayReadyOnWinRT() &&
++    if (allow_legacy_playback_window_ &&
++        media::SupportLegacyPlayReadyOnWinRT() &&
 +        render_frame_host_->IsActive() && playback_windows_.size() < 4) {
 +      auto result = ContentProtectionWindow::Create(
 +          render_frame_host_, ContentProtectionWindow::Mode::kNativePlayback);
@@ -470,7 +605,11 @@ diff --git a/content/browser/media/media_interface_proxy.cc b/content/browser/me
  #endif  // BUILDFLAG(IS_WIN)
  
    void BindEmbedderReceiver(mojo::GenericPendingReceiver receiver) override {
-@@ -285,6 +339,8 @@
+@@ -282,9 +339,12 @@
+  private:
+   const raw_ptr<RenderFrameHost> render_frame_host_;
+   const media::CdmType cdm_type_;
++  [[maybe_unused]] const bool allow_legacy_playback_window_;
  
  #if BUILDFLAG(IS_WIN)
    mojo::RemoteSet<media::mojom::MuteStateObserver> site_mute_observers_;
@@ -479,7 +618,17 @@ diff --git a/content/browser/media/media_interface_proxy.cc b/content/browser/me
  
    // `has_value()` indicates `ContentProtectionWindow::Create()` has been
    // attempted. The inner pointer is null if creation failed. This prevents
-@@ -437,7 +493,8 @@
+@@ -308,7 +368,8 @@
+ #endif
+ 
+   auto frame_factory_getter = base::BindRepeating(
+-      &MediaInterfaceProxy::GetFrameServices, base::Unretained(this), cdm_type);
++      &MediaInterfaceProxy::GetFrameServices, base::Unretained(this), cdm_type,
++      /*allow_legacy_playback_window=*/false);
+   media_interface_factory_ptr_ = std::make_unique<MediaInterfaceFactoryHolder>(
+       base::BindRepeating(&GetMediaService), frame_factory_getter);
+   secondary_interface_factory_ = std::make_unique<MediaInterfaceFactoryHolder>(
+@@ -437,7 +498,8 @@
  
    // For protected playback, the service should have already been initialized
    // with a CDM path in CreateCdm().
@@ -489,7 +638,7 @@ diff --git a/content/browser/media/media_interface_proxy.cc b/content/browser/me
    if (factory) {
      factory->CreateMediaFoundationRenderer(
          std::move(media_log_remote), std::move(receiver),
-@@ -486,6 +543,31 @@
+@@ -486,6 +548,27 @@
    // Fallback to use library CDM below.
    ReportCdmTypeUMA(CrosCdmType::kChromeCdm);
  #elif BUILDFLAG(IS_WIN)
@@ -508,21 +657,58 @@ diff --git a/content/browser/media/media_interface_proxy.cc b/content/browser/me
 +                              media::CreateCdmStatus::kInvalidCdmConfig);
 +      return;
 +    }
-+    auto* factory = GetMediaFoundationServiceInterfaceFactory(
-+        base::FilePath(), /*use_legacy_playready=*/true);
-+    if (factory) {
-+      factory->CreateCdm(cdm_config, std::move(callback));
-+      return;
-+    }
-+    std::move(callback).Run(mojo::NullRemote(), nullptr,
-+                            media::CreateCdmStatus::kCdmFactoryCreationFailed);
++    GetContentClient()->browser()->PrepareLegacyPlayReadyStorage(
++        frame, base::BindOnce(&MediaInterfaceProxy::OnLegacyPlayReadyStoragePrepared,
++                              weak_factory_.GetWeakPtr(), cdm_config,
++                              std::move(callback)));
 +    return;
 +  }
    if (ShouldUseMediaFoundationServiceForCdm(cdm_config)) {
      if (!cdm_config.allow_distinctive_identifier ||
          !cdm_config.allow_persistent_state) {
-@@ -546,30 +628,43 @@
+@@ -534,47 +617,91 @@
+ }
+ 
+ mojo::PendingRemote<media::mojom::FrameInterfaceFactory>
+-MediaInterfaceProxy::GetFrameServices(const media::CdmType& cdm_type) {
++MediaInterfaceProxy::GetFrameServices(
++    const media::CdmType& cdm_type,
++    bool allow_legacy_playback_window) {
+   mojo::PendingRemote<media::mojom::FrameInterfaceFactory> factory;
+   frame_factories_.Add(
+       std::make_unique<FrameInterfaceFactoryImpl>(
+-          static_cast<RenderFrameHostImpl*>(&render_frame_host()), cdm_type),
++          static_cast<RenderFrameHostImpl*>(&render_frame_host()), cdm_type,
++          allow_legacy_playback_window),
+       factory.InitWithNewPipeAndPassReceiver());
+   return factory;
+ }
+ 
  #if BUILDFLAG(IS_WIN)
++void MediaInterfaceProxy::OnLegacyPlayReadyStoragePrepared(
++    media::CdmConfig cdm_config,
++    CreateCdmCallback callback,
++    base::FilePath store) {
++  if (store.empty() || !render_frame_host().IsActive()) {
++    std::move(callback).Run(mojo::NullRemote(), nullptr,
++                            media::CreateCdmStatus::kGetCdmPrefDataFailed);
++    return;
++  }
++  if (use_legacy_playready_ && legacy_playready_store_ != store) {
++    mf_interface_factory_remote_.reset();
++  }
++  legacy_playready_store_ = std::move(store);
++
++  auto* factory = GetMediaFoundationServiceInterfaceFactory(
++      base::FilePath(), /*use_legacy_playready=*/true);
++  if (!factory) {
++    std::move(callback).Run(mojo::NullRemote(), nullptr,
++                            media::CreateCdmStatus::kCdmFactoryCreationFailed);
++    return;
++  }
++  factory->CreateCdm(cdm_config, std::move(callback));
++}
++
  media::mojom::InterfaceFactory*
  MediaInterfaceProxy::GetMediaFoundationServiceInterfaceFactory(
 -    const base::FilePath& cdm_path) {
@@ -533,9 +719,10 @@ diff --git a/content/browser/media/media_interface_proxy.cc b/content/browser/me
  
    // TODO(xhwang): Also check protected media identifier content setting.
 -  if (!media::SupportMediaFoundationPlayback()) {
-+  const bool supported = use_legacy_playready
-+                             ? media::SupportLegacyPlayReadyOnWinRT()
-+                             : media::SupportMediaFoundationPlayback();
++  const bool supported =
++      use_legacy_playready ? media::SupportLegacyPlayReadyOnWinRT() &&
++                                 !legacy_playready_store_.empty()
++                           : media::SupportMediaFoundationPlayback();
 +  if (!supported) {
      DLOG(ERROR) << "Media foundation encrypted or clear playback not supported";
      return nullptr;
@@ -566,16 +753,48 @@ diff --git a/content/browser/media/media_interface_proxy.cc b/content/browser/me
 +  // The legacy engine has a distinct process key and no external CDM library.
 +  const auto cdm_type =
 +      use_legacy_playready ? media::kLegacyPlayReadyCdmType : media::CdmType();
++  const GURL site = use_legacy_playready
++                       ? render_frame_host().GetLastCommittedOrigin().GetURL()
++                       : render_frame_host()
++                             .GetSiteInstance()
++                             ->GetSecurityPrincipal()
++                             .GetDeprecatedSiteURL();
    auto& mf_service = GetMediaFoundationService(
 -      media::CdmType(), render_frame_host().GetBrowserContext(),
-+      cdm_type, render_frame_host().GetBrowserContext(),
-       render_frame_host()
-           .GetSiteInstance()
-           ->GetSecurityPrincipal()
+-      render_frame_host()
+-          .GetSiteInstance()
+-          ->GetSecurityPrincipal()
+-          .GetDeprecatedSiteURL(),
+-      cdm_path);
++      cdm_type, render_frame_host().GetBrowserContext(), site, cdm_path,
++      use_legacy_playready ? std::optional(legacy_playready_store_)
++                           : std::nullopt);
+ 
+   // Passing an empty CdmType as MediaFoundation-based CDMs don't use CdmStorage
+   // currently.
+@@ -584,7 +711,7 @@
+   // registration and populate that info here.
+   mf_service.CreateInterfaceFactory(
+       mf_interface_factory_remote_.BindNewPipeAndPassReceiver(),
+-      GetFrameServices(media::CdmType()));
++      GetFrameServices(media::CdmType(), use_legacy_playready));
+   // Handle unexpected mojo pipe disconnection such as MediaFoundationService
+   // process crashed or killed in the browser task manager.
+   mf_interface_factory_remote_.reset_on_disconnect();
 diff --git a/content/browser/media/media_interface_proxy.h b/content/browser/media/media_interface_proxy.h
 --- a/content/browser/media/media_interface_proxy.h
 +++ b/content/browser/media/media_interface_proxy.h
-@@ -131,13 +131,15 @@
+@@ -98,7 +98,8 @@
+   // register the appropriate CdmStorage interface needed by the CDM. If
+   // |cdm_type| is empty, CdmStorage interface won't be available.
+   mojo::PendingRemote<media::mojom::FrameInterfaceFactory> GetFrameServices(
+-      const media::CdmType& cdm_type);
++      const media::CdmType& cdm_type,
++      bool allow_legacy_playback_window = false);
+ 
+ #if BUILDFLAG(ENABLE_LIBRARY_CDMS)
+   // Gets a CdmFactory pointer for |key_system|. Returns null if unexpected
+@@ -131,13 +132,19 @@
    // Gets the InterfaceFactory from MediaFoundationService. May return null if
    // MediaFoundationService cannot be used or connection failed.
    InterfaceFactory* GetMediaFoundationServiceInterfaceFactory(
@@ -583,6 +802,9 @@ diff --git a/content/browser/media/media_interface_proxy.h b/content/browser/med
 +      const base::FilePath& cdm_path, bool use_legacy_playready = false);
  
 -  void ConnectToMediaFoundationService(const base::FilePath& cdm_path);
++  void OnLegacyPlayReadyStoragePrepared(media::CdmConfig cdm_config,
++                                        CreateCdmCallback callback,
++                                        base::FilePath store);
 +  void ConnectToMediaFoundationService(const base::FilePath& cdm_path,
 +                                       bool use_legacy_playready);
    bool ShouldUseMediaFoundationServiceForCdm(
@@ -590,9 +812,376 @@ diff --git a/content/browser/media/media_interface_proxy.h b/content/browser/med
  
    mojo::Remote<media::mojom::InterfaceFactory> mf_interface_factory_remote_;
 +  bool use_legacy_playready_ = false;
++  base::FilePath legacy_playready_store_;
  #endif  // BUILDFLAG(IS_WIN)
  
    mojo::UniqueReceiverSet<media::mojom::FrameInterfaceFactory> frame_factories_;
+diff --git a/content/browser/media/service_factory.cc b/content/browser/media/service_factory.cc
+--- a/content/browser/media/service_factory.cc
++++ b/content/browser/media/service_factory.cc
+@@ -2,6 +2,8 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include <type_traits>
++
+ #include "content/browser/media/service_factory.h"
+ 
+ #include <map>
+@@ -36,6 +38,17 @@
+ 
+ namespace content {
+ 
++#if BUILDFLAG(IS_WIN)
++class LegacyPlayReadyServiceLauncher {
++ public:
++  static void Configure(ServiceProcessHost::Options& options,
++                        const base::FilePath& store_path) {
++    options.WithLegacyPlayReadyStore(
++        store_path, base::PassKey<LegacyPlayReadyServiceLauncher>());
++  }
++};
++#endif  // BUILDFLAG(IS_WIN)
++
+ namespace {
+ 
+ #if BUILDFLAG(IS_MAC)
+@@ -144,7 +157,9 @@
+ 
+ // Services are keyed on CDM type, user profile and site URL. Note that site
+ // is not normal URL nor origin. See chrome/browser/site_isolation for details.
+-using ServiceKey = std::tuple<media::CdmType, const BrowserContext*, GURL>;
++using ServiceKey =
++    std::tuple<media::CdmType, const BrowserContext*, GURL,
++               std::optional<base::FilePath>>;
+ 
+ std::ostream& operator<<(std::ostream& os, const ServiceKey& key) {
+   return os << "{" << std::get<0>(key).ToString() << ", " << std::get<1>(key)
+@@ -227,9 +242,10 @@
+               BrowserContext* browser_context,
+               const GURL& site,
+               const std::string& service_name,
+-              const base::FilePath& cdm_path) {
++              const base::FilePath& cdm_path,
++              std::optional<base::FilePath> legacy_playready_store = std::nullopt) {
+   // The service is always per CDM type, per user profile and per site.
+-  ServiceKey key = {cdm_type, browser_context, site};
++  ServiceKey key = {cdm_type, browser_context, site, legacy_playready_store};
+   DVLOG(2) << __func__ << ": key=" << key;
+ 
+   // Generate the service display name.
+@@ -248,6 +264,11 @@
+     ServiceProcessHost::Options options;
+     options.WithDisplayName(display_name);
+     options.WithSite(site);
++#if BUILDFLAG(IS_WIN)
++    if (legacy_playready_store) {
++      LegacyPlayReadyServiceLauncher::Configure(options, *legacy_playready_store);
++    }
++#endif
+     ServiceProcessHost::Launch(broker_remote.BindNewPipeAndPassReceiver(),
+                                options.Pass());
+ 
+@@ -262,6 +283,13 @@
+         token_provider_remote.InitWithNewPipeAndPassReceiver());
+     broker_remote->GetService(cdm_path, std::move(token_provider_remote),
+                               remote.BindNewPipeAndPassReceiver());
++#elif BUILDFLAG(IS_WIN)
++    if constexpr (std::is_same_v<T, media::mojom::MediaFoundationService>) {
++      broker_remote->GetService(cdm_path, std::move(legacy_playready_store),
++                                remote.BindNewPipeAndPassReceiver());
++    } else {
++      broker_remote->GetService(cdm_path, remote.BindNewPipeAndPassReceiver());
++    }
+ #else
+     broker_remote->GetService(cdm_path, remote.BindNewPipeAndPassReceiver());
+ #endif  // BUILDFLAG(IS_MAC)
+@@ -290,9 +318,11 @@
+     const media::CdmType& cdm_type,
+     BrowserContext* browser_context,
+     const GURL& site,
+-    const base::FilePath& cdm_path) {
++    const base::FilePath& cdm_path,
++    std::optional<base::FilePath> legacy_playready_store) {
+   return GetService<media::mojom::MediaFoundationService>(
+-      cdm_type, browser_context, site, "Media Foundation Service", cdm_path);
++      cdm_type, browser_context, site, "Media Foundation Service", cdm_path,
++      std::move(legacy_playready_store));
+ }
+ #endif  // BUILDFLAG(IS_WIN)
+ 
+diff --git a/content/browser/media/service_factory.h b/content/browser/media/service_factory.h
+--- a/content/browser/media/service_factory.h
++++ b/content/browser/media/service_factory.h
+@@ -5,6 +5,8 @@
+ #ifndef CONTENT_BROWSER_MEDIA_SERVICE_FACTORY_H_
+ #define CONTENT_BROWSER_MEDIA_SERVICE_FACTORY_H_
+ 
++#include <optional>
++
+ #include "base/token.h"
+ #include "build/build_config.h"
+ #include "content/public/common/cdm_info.h"
+@@ -34,7 +36,8 @@
+     const media::CdmType& cdm_type,
+     BrowserContext* browser_context,
+     const GURL& site,
+-    const base::FilePath& cdm_path);
++    const base::FilePath& cdm_path,
++    std::optional<base::FilePath> legacy_playready_store = std::nullopt);
+ #endif  // BUILDFLAG(IS_WIN)
+ 
+ }  // namespace content
+diff --git a/content/browser/service_host/service_process_host_impl.cc b/content/browser/service_host/service_process_host_impl.cc
+--- a/content/browser/service_host/service_process_host_impl.cc
++++ b/content/browser/service_host/service_process_host_impl.cc
+@@ -6,6 +6,7 @@
+ #include <string>
+ #include <utility>
+ 
++#include "base/command_line.h"
+ #include "base/functional/bind.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "content/browser/service_host/service_process_tracker.h"
+@@ -20,6 +21,7 @@
+ #include "mojo/public/cpp/bindings/generic_pending_receiver.h"
+ #include "mojo/public/cpp/bindings/remote.h"
+ #include "sandbox/policy/mojom/sandbox.mojom.h"
++#include "sandbox/policy/switches.h"
+ 
+ namespace content {
+ 
+@@ -63,6 +65,15 @@
+   if (!service_options.preload_libraries.empty()) {
+     utility_options.WithPreloadLibraries(service_options.preload_libraries);
+   }
++  if (service_options.legacy_playready_store) {
++    if (sandbox != sandbox::mojom::Sandbox::kMediaFoundationCdm ||
++        base::CommandLine::ForCurrentProcess()->HasSwitch(
++            sandbox::policy::switches::kNoSandbox)) {
++      return;
++    }
++    utility_options.WithLegacyPlayReadyStore(
++        std::move(*service_options.legacy_playready_store));
++  }
+ #endif  // BUILDFLAG(IS_WIN)
+   if (service_options.allow_gpu_client.has_value() &&
+       service_options.allow_gpu_client.value()) {
+diff --git a/content/browser/service_host/utility_process_host.cc b/content/browser/service_host/utility_process_host.cc
+--- a/content/browser/service_host/utility_process_host.cc
++++ b/content/browser/service_host/utility_process_host.cc
+@@ -227,6 +227,12 @@
+   preload_libraries_ = preloads;
+   return *this;
+ }
++
++UtilityProcessHost::Options&
++UtilityProcessHost::Options::WithLegacyPlayReadyStore(base::FilePath store) {
++  legacy_playready_store_ = std::move(store);
++  return *this;
++}
+ #endif  // BUILDFLAG(IS_WIN)
+ 
+ UtilityProcessHost::Options&
+@@ -560,6 +566,10 @@
+   if (!options_.preload_libraries_.empty()) {
+     delegate->SetPreloadLibraries(options_.preload_libraries_);
+   }
++  if (options_.legacy_playready_store_) {
++    delegate->SetLegacyPlayReadyStore(
++        std::move(*options_.legacy_playready_store_));
++  }
+ 
+   // Not possible to transfer the event for an unsandboxed process.
+   if (!sandbox::policy::IsUnsandboxedSandboxType(options_.sandbox_type_)) {
+diff --git a/content/browser/service_host/utility_process_host.h b/content/browser/service_host/utility_process_host.h
+--- a/content/browser/service_host/utility_process_host.h
++++ b/content/browser/service_host/utility_process_host.h
+@@ -120,6 +120,7 @@
+     // Specifies libraries to preload before the sandbox is locked down. Paths
+     // should be absolute.
+     Options& WithPreloadLibraries(const std::vector<base::FilePath>& preloads);
++    Options& WithLegacyPlayReadyStore(base::FilePath store);
+ #endif  // BUILDFLAG(IS_WIN)
+ 
+     // Allows the child process to bind viz.mojom.Gpu.
+@@ -178,6 +179,7 @@
+ #if BUILDFLAG(IS_WIN)
+     // Libraries to load before sandbox lockdown. Only used on Windows.
+     std::vector<base::FilePath> preload_libraries_;
++    std::optional<base::FilePath> legacy_playready_store_;
+ #endif  // BUILDFLAG(IS_WIN)
+ 
+ #if BUILDFLAG(USE_ZYGOTE)
+diff --git a/content/browser/service_host/utility_sandbox_delegate.h b/content/browser/service_host/utility_sandbox_delegate.h
+--- a/content/browser/service_host/utility_sandbox_delegate.h
++++ b/content/browser/service_host/utility_sandbox_delegate.h
+@@ -58,6 +58,7 @@
+   // Set the event used for bootstrap info. Takes a duplicate of the passed
+   // event and ensures it is passed to the utility process.
+   void SetBootstrapStatusEvent(const base::WaitableEvent& event);
++  void SetLegacyPlayReadyStore(base::FilePath store);
+ #endif  // BUILDFLAG(IS_WIN)
+ 
+ #if BUILDFLAG(USE_ZYGOTE)
+@@ -87,6 +88,7 @@
+   void AddDelegateData(sandbox::TargetPolicy* policy);
+ 
+   std::vector<base::FilePath> preload_libraries_;
++  std::optional<base::FilePath> legacy_playready_store_;
+ 
+   std::optional<base::win::ScopedHandle> event_handle_to_inherit_;
+ #endif  // BUILDFLAG(IS_WIN)
+diff --git a/content/browser/service_host/utility_sandbox_delegate_win.cc b/content/browser/service_host/utility_sandbox_delegate_win.cc
+--- a/content/browser/service_host/utility_sandbox_delegate_win.cc
++++ b/content/browser/service_host/utility_sandbox_delegate_win.cc
+@@ -273,14 +273,26 @@
+ 
+ }  // namespace
+ 
++void UtilitySandboxedProcessLauncherDelegate::SetLegacyPlayReadyStore(
++    base::FilePath store) {
++  CHECK_EQ(sandbox_type_, sandbox::mojom::Sandbox::kMediaFoundationCdm);
++  CHECK(store.empty() || (store.IsAbsolute() && !store.ReferencesParent()));
++  legacy_playready_store_ = std::move(store);
++}
++
+ std::string UtilitySandboxedProcessLauncherDelegate::GetSandboxTag() {
++  if (legacy_playready_store_) {
++    // The file rule belongs only to this launch and must never be cached
++    // under the ordinary utility process sandbox tag.
++    return {};
++  }
+   return sandbox::policy::SandboxWin::GetSandboxTagForDelegate(
+       "utility", GetSandboxType());
+ }
+ 
+ bool UtilitySandboxedProcessLauncherDelegate::GetAppContainerId(
+     std::string* appcontainer_id) {
+-  if (app_container_disabled_) {
++  if (app_container_disabled_ || legacy_playready_store_) {
+     return false;
+   }
+   switch (sandbox_type_) {
+@@ -388,10 +400,27 @@
+   }
+ 
+   if (sandbox_type_ == sandbox::mojom::Sandbox::kMediaFoundationCdm) {
+-    auto result = config->SetTokenLevel(sandbox::USER_UNPROTECTED,
+-                                        sandbox::USER_UNPROTECTED);
+-    if (result != sandbox::SBOX_ALL_OK) {
+-      return false;
++    if (legacy_playready_store_) {
++      if (!legacy_playready_store_->empty()) {
++        // The restricted CDM can render to its browser-owned window on the
++        // browser desktop and reach only the store through the file broker.
++        config->SetDesktop(sandbox::Desktop::kDefault);
++        const auto& directory = *legacy_playready_store_;
++        constexpr auto access = sandbox::FileSemantics::kAllowAny;
++        if (config->AllowFileAccess(access, directory.value()) !=
++                sandbox::SBOX_ALL_OK ||
++            config->AllowFileAccess(
++                access, directory.Append(FILE_PATH_LITERAL("*")).value()) !=
++                sandbox::SBOX_ALL_OK) {
++          return false;
++        }
++      }
++    } else {
++      auto result = config->SetTokenLevel(sandbox::USER_UNPROTECTED,
++                                          sandbox::USER_UNPROTECTED);
++      if (result != sandbox::SBOX_ALL_OK) {
++        return false;
++      }
+     }
+   }
+ 
+diff --git a/content/public/browser/content_browser_client.cc b/content/public/browser/content_browser_client.cc
+--- a/content/public/browser/content_browser_client.cc
++++ b/content/public/browser/content_browser_client.cc
+@@ -249,6 +249,14 @@
+   return site_url.spec();
+ }
+ 
++#if BUILDFLAG(IS_WIN)
++void ContentBrowserClient::PrepareLegacyPlayReadyStorage(
++    RenderFrameHost& frame,
++    base::OnceCallback<void(base::FilePath)> callback) {
++  std::move(callback).Run(base::FilePath());
++}
++#endif  // BUILDFLAG(IS_WIN)
++
+ void ContentBrowserClient::OverrideURLLoaderFactoryParams(
+     BrowserContext* browser_context,
+     const url::Origin& origin,
+diff --git a/content/public/browser/content_browser_client.h b/content/public/browser/content_browser_client.h
+--- a/content/public/browser/content_browser_client.h
++++ b/content/public/browser/content_browser_client.h
+@@ -578,6 +578,15 @@
+       BrowserContext* browser_context,
+       const GURL& site_url);
+ 
++#if BUILDFLAG(IS_WIN)
++  // Prepares the exact document origin's legacy CDM directory. An empty path
++  // refuses the request. The browser derives the directory from its profile
++  // and origin state without accepting a path from an untrusted process.
++  virtual void PrepareLegacyPlayReadyStorage(
++      RenderFrameHost& frame,
++      base::OnceCallback<void(base::FilePath)> callback);
++#endif  // BUILDFLAG(IS_WIN)
++
+   // This method allows the //content embedder to override |factory_params| with
+   // |origin|-specific properties (e.g. with relaxed Cross-Origin Read Blocking
+   // enforcement as needed by some extensions, or with extension-specific CORS
+diff --git a/content/public/browser/service_process_host.cc b/content/public/browser/service_process_host.cc
+--- a/content/public/browser/service_process_host.cc
++++ b/content/public/browser/service_process_host.cc
+@@ -76,6 +76,14 @@
+   preload_libraries = std::move(preloads);
+   return *this;
+ }
++
++ServiceProcessHost::Options&
++ServiceProcessHost::Options::WithLegacyPlayReadyStore(
++    base::FilePath store,
++    base::PassKey<LegacyPlayReadyServiceLauncher>) {
++  legacy_playready_store = std::move(store);
++  return *this;
++}
+ #endif  // #if BUILDFLAG(IS_WIN)
+ 
+ ServiceProcessHost::Options& ServiceProcessHost::Options::WithGpuClient(
+diff --git a/content/public/browser/service_process_host.h b/content/public/browser/service_process_host.h
+--- a/content/public/browser/service_process_host.h
++++ b/content/public/browser/service_process_host.h
+@@ -37,6 +37,7 @@
+ // Passkeys for service process host Options.
+ class ServiceProcessHostGpuClient;
+ class ServiceProcessHostPreloadLibraries;
++class LegacyPlayReadyServiceLauncher;
+ 
+ // Sandbox type for ServiceProcessHost::Launch<remote>() is found by
+ // template matching on |remote|. Consult security-dev@chromium.org and
+@@ -123,6 +124,12 @@
+     Options& WithPreloadedLibraries(
+         std::vector<base::FilePath> preload_libraries,
+         base::PassKey<ServiceProcessHostPreloadLibraries> passkey);
++
++    // Selects the restricted RT Media Foundation policy. Empty path is for
++    // capability probing and grants no data directory access.
++    Options& WithLegacyPlayReadyStore(
++        base::FilePath store,
++        base::PassKey<LegacyPlayReadyServiceLauncher>);
+ #endif  // BUILDFLAG(IS_WIN)
+ 
+     // Allows the viz.mojom.Gpu client to be bound via the process host on
+@@ -144,6 +151,7 @@
+     base::WeakPtr<Observer> observer;
+ #if BUILDFLAG(IS_WIN)
+     std::vector<base::FilePath> preload_libraries;
++    std::optional<base::FilePath> legacy_playready_store;
+ #endif  // BUILDFLAG(IS_WIN)
+     std::optional<bool> allow_gpu_client;
+   };
 diff --git a/content/renderer/media/media_factory.cc b/content/renderer/media/media_factory.cc
 --- a/content/renderer/media/media_factory.cc
 +++ b/content/renderer/media/media_factory.cc
@@ -795,7 +1384,28 @@ diff --git a/media/cdm/cdm_type.h b/media/cdm/cdm_type.h
 diff --git a/media/cdm/win/media_foundation_cdm.cc b/media/cdm/win/media_foundation_cdm.cc
 --- a/media/cdm/win/media_foundation_cdm.cc
 +++ b/media/cdm/win/media_foundation_cdm.cc
-@@ -801,6 +801,23 @@
+@@ -384,7 +384,8 @@
+     const SessionMessageCB& session_message_cb,
+     const SessionClosedCB& session_closed_cb,
+     const SessionKeysChangeCB& session_keys_change_cb,
+-    const SessionExpirationUpdateCB& session_expiration_update_cb)
++    const SessionExpirationUpdateCB& session_expiration_update_cb,
++    bool use_legacy)
+     : uma_prefix_(uma_prefix),
+       create_mf_cdm_cb_(create_mf_cdm_cb),
+       is_type_supported_cb_(is_type_supported_cb),
+@@ -396,8 +397,8 @@
+       session_expiration_update_cb_(session_expiration_update_cb) {
+   DVLOG_FUNC(1);
+   CHECK(!uma_prefix_.empty());
+-  CHECK(create_mf_cdm_cb_);
+-  CHECK(is_type_supported_cb_);
++  CHECK(use_legacy || create_mf_cdm_cb_);
++  CHECK(use_legacy || is_type_supported_cb_);
+   CHECK(session_message_cb_);
+   CHECK(session_closed_cb_);
+   CHECK(session_keys_change_cb_);
+@@ -801,6 +802,23 @@
    return cdm_proxy_;
  }
  
@@ -822,7 +1432,17 @@ diff --git a/media/cdm/win/media_foundation_cdm.cc b/media/cdm/win/media_foundat
 diff --git a/media/cdm/win/media_foundation_cdm.h b/media/cdm/win/media_foundation_cdm.h
 --- a/media/cdm/win/media_foundation_cdm.h
 +++ b/media/cdm/win/media_foundation_cdm.h
-@@ -125,6 +125,8 @@
+@@ -88,7 +88,8 @@
+       const SessionMessageCB& session_message_cb,
+       const SessionClosedCB& session_closed_cb,
+       const SessionKeysChangeCB& session_keys_change_cb,
+-      const SessionExpirationUpdateCB& session_expiration_update_cb);
++      const SessionExpirationUpdateCB& session_expiration_update_cb,
++      bool use_legacy = false);
+   MediaFoundationCdm(const MediaFoundationCdm&) = delete;
+   MediaFoundationCdm& operator=(const MediaFoundationCdm&) = delete;
+ 
+@@ -125,6 +126,8 @@
    // CdmContext implementation.
    bool RequiresMediaFoundationRenderer() override;
    scoped_refptr<MediaFoundationCdmProxy> GetMediaFoundationCdmProxy() override;
@@ -834,12 +1454,12 @@ diff --git a/media/cdm/win/media_foundation_cdm.h b/media/cdm/win/media_foundati
 diff --git a/media/cdm/win/media_foundation_cdm_factory.cc b/media/cdm/win/media_foundation_cdm_factory.cc
 --- a/media/cdm/win/media_foundation_cdm_factory.cc
 +++ b/media/cdm/win/media_foundation_cdm_factory.cc
-@@ -16,10 +16,11 @@
+@@ -16,10 +16,10 @@
  #include "base/task/bind_post_task.h"
  #include "base/task/thread_pool.h"
  #include "base/win/windows_handle_util.h"
 -#include "base/win/windows_version.h"
- #include "build/build_config.h"
+-#include "build/build_config.h"
  #include "media/base/cdm_config.h"
 +#include "media/base/key_system_names.h"
  #include "media/base/key_systems.h"
@@ -847,17 +1467,154 @@ diff --git a/media/cdm/win/media_foundation_cdm_factory.cc b/media/cdm/win/media
  #include "media/base/win/mf_helpers.h"
  #include "media/cdm/cdm_paths.h"
  #include "media/cdm/win/media_foundation_cdm.h"
-@@ -176,8 +177,8 @@
- #if defined(ARCH_CPU_ARMEL)
-   // Match only the legacy key system on Windows 8.1 ARM32. Keep the existing
-   // persistent-state and identifier permission checks and origin isolation.
+@@ -67,8 +67,10 @@
+ }  // namespace
+ 
+ MediaFoundationCdmFactory::MediaFoundationCdmFactory(
+-    std::unique_ptr<CdmAuxiliaryHelper> helper)
++    std::unique_ptr<CdmAuxiliaryHelper> helper,
++    base::FilePath legacy_playready_store)
+     : helper_(std::move(helper)),
++      legacy_playready_store_(std::move(legacy_playready_store)),
+       cdm_origin_crash_key_(&g_origin_crash_key,
+                             helper_->GetCdmOrigin().Serialize()) {}
+ 
+@@ -103,6 +105,18 @@
+                      session_closed_cb, session_keys_change_cb,
+                      session_expiration_update_cb, std::move(cdm_created_cb));
+ 
++  if (cdm_config.key_system == kLegacyPlayReadyKeySystem) {
++    // The browser has authorized this origin's directory when launching the
++    // separate legacy service. The modern LPAC storage service is unused.
++    std::move(init_cdm_cb).Run(0u, nullptr);
++    return;
++  }
++
++  if (!legacy_playready_store_.empty()) {
++    std::move(init_cdm_cb).Run(0u, nullptr);
++    return;
++  }
++
+   // Fetch the browser-owned HWND for Media Foundation GPU adapter selection.
+   // The HWND is owned and kept correctly parented by the browser process, so
+   // we only need to fetch it once at CDM construction time.
+@@ -130,14 +144,22 @@
+     CdmCreatedCB cdm_created_cb,
+     uint32_t content_protection_hwnd_value,
+     std::unique_ptr<MediaFoundationCdmData> media_foundation_cdm_data) {
+-  if (!media_foundation_cdm_data) {
++  const bool use_legacy = cdm_config.key_system == kLegacyPlayReadyKeySystem;
++  if ((use_legacy && (!SupportLegacyPlayReadyOnWinRT() ||
++                      cdm_config.use_hw_secure_codecs ||
++                      legacy_playready_store_.empty())) ||
++      (!use_legacy && !legacy_playready_store_.empty())) {
++    std::move(cdm_created_cb).Run(nullptr, CreateCdmStatus::kInvalidCdmConfig);
++    return;
++  }
++  if (!use_legacy && !media_foundation_cdm_data) {
+     std::move(cdm_created_cb)
+         .Run(nullptr, CreateCdmStatus::kGetCdmPrefDataFailed);
+     return;
+   }
+ 
+   // Don't cache `cdm_origin_id` in this class since user can clear it any time.
+-  if (media_foundation_cdm_data->origin_id.is_empty()) {
++  if (!use_legacy && media_foundation_cdm_data->origin_id.is_empty()) {
+     std::move(cdm_created_cb)
+         .Run(nullptr, CreateCdmStatus::kGetCdmOriginIdFailed);
+     return;
+@@ -150,52 +172,37 @@
+                                            cdm_config.use_hw_secure_codecs) +
+                     ".";
+ 
++  MediaFoundationCdm::CreateMFCdmCB create_cdm;
++  MediaFoundationCdm::IsTypeSupportedCB is_type_supported;
++  if (!use_legacy) {
++    create_cdm = base::BindRepeating(
++        &MediaFoundationCdmFactory::CreateMfCdm, weak_factory_.GetWeakPtr(),
++        cdm_config, media_foundation_cdm_data->origin_id,
++        media_foundation_cdm_data->client_token,
++        media_foundation_cdm_data->cdm_store_path_root);
++    is_type_supported = base::BindRepeating(
++        &MediaFoundationCdmFactory::IsTypeSupported, weak_factory_.GetWeakPtr(),
++        cdm_config.key_system);
++  }
+   auto cdm = base::MakeRefCounted<MediaFoundationCdm>(
+       uma_prefix,
+       reinterpret_cast<HWND>(
+           base::win::Uint32ToHandle(content_protection_hwnd_value)),
+-      base::BindRepeating(&MediaFoundationCdmFactory::CreateMfCdm,
+-                          weak_factory_.GetWeakPtr(), cdm_config,
+-                          media_foundation_cdm_data->origin_id,
+-                          media_foundation_cdm_data->client_token,
+-                          media_foundation_cdm_data->cdm_store_path_root),
+-      base::BindRepeating(&MediaFoundationCdmFactory::IsTypeSupported,
+-                          weak_factory_.GetWeakPtr(), cdm_config.key_system),
++      create_cdm, is_type_supported,
+       base::BindRepeating(&MediaFoundationCdmFactory::StoreClientToken,
+                           weak_factory_.GetWeakPtr()),
+       base::BindRepeating(&MediaFoundationCdmFactory::OnCdmEvent,
+                           weak_factory_.GetWeakPtr()),
+       session_message_cb, session_closed_cb, session_keys_change_cb,
+-      session_expiration_update_cb);
++      session_expiration_update_cb, use_legacy);
+ 
+   // `cdm_created_cb` should always be run asynchronously.
+   auto bound_cdm_created_cb =
+       base::BindPostTaskToCurrentDefault(std::move(cdm_created_cb));
+ 
+-  HRESULT hr;
+-#if defined(ARCH_CPU_ARMEL)
+-  // Match only the legacy key system on Windows 8.1 ARM32. Keep the existing
+-  // persistent-state and identifier permission checks and origin isolation.
 -  if (base::win::GetVersion() == base::win::Version::WIN8_1 &&
 -      cdm_config.key_system == "com.microsoft.playready") {
-+  if (SupportLegacyPlayReadyOnWinRT() &&
-+      cdm_config.key_system == kLegacyPlayReadyKeySystem) {
-     const auto& root = media_foundation_cdm_data->cdm_store_path_root;
-     if (cdm_config.use_hw_secure_codecs) {
-       // The legacy API cannot attest to the hardware-secure codec request.
+-    const auto& root = media_foundation_cdm_data->cdm_store_path_root;
+-    if (cdm_config.use_hw_secure_codecs) {
+-      // The legacy API cannot attest to the hardware-secure codec request.
+-      hr = E_NOTIMPL;
+-    } else if (root.empty()) {
+-      hr = E_INVALIDARG;
+-    } else {
+-      auto path = GetCdmStorePath(root, media_foundation_cdm_data->origin_id,
+-                                  cdm_config.key_system);
+-      hr = base::CreateDirectory(path)
+-               ? cdm->InitializeLegacyPlayReady(path.value())
+-               : E_ACCESSDENIED;
+-    }
+-  } else
+-#endif
+-  {
+-    hr = cdm->Initialize();
+-  }
++  const HRESULT hr =
++      use_legacy ? cdm->InitializeLegacyPlayReady(legacy_playready_store_.value())
++                 : cdm->Initialize();
+ 
+   static bool s_first_initialize_reported = false;
+   if (!s_first_initialize_reported) {
+diff --git a/media/cdm/win/media_foundation_cdm_factory.h b/media/cdm/win/media_foundation_cdm_factory.h
+--- a/media/cdm/win/media_foundation_cdm_factory.h
++++ b/media/cdm/win/media_foundation_cdm_factory.h
+@@ -27,7 +27,9 @@
+ 
+ class MEDIA_EXPORT MediaFoundationCdmFactory final : public CdmFactory {
+  public:
+-  MediaFoundationCdmFactory(std::unique_ptr<CdmAuxiliaryHelper> helper);
++  explicit MediaFoundationCdmFactory(
++      std::unique_ptr<CdmAuxiliaryHelper> helper,
++      base::FilePath legacy_playready_store = {});
+   MediaFoundationCdmFactory(const MediaFoundationCdmFactory&) = delete;
+   MediaFoundationCdmFactory& operator=(const MediaFoundationCdmFactory&) =
+       delete;
+@@ -97,6 +99,7 @@
+                    Microsoft::WRL::ComPtr<IMFContentDecryptionModule>& mf_cdm);
+ 
+   std::unique_ptr<CdmAuxiliaryHelper> helper_;
++  const base::FilePath legacy_playready_store_;
+ 
+   // CDM origin crash key used in crash reporting.
+   crash_reporter::ScopedCrashKeyString cdm_origin_crash_key_;
 diff --git a/media/filters/chunk_demuxer.cc b/media/filters/chunk_demuxer.cc
 --- a/media/filters/chunk_demuxer.cc
 +++ b/media/filters/chunk_demuxer.cc
@@ -1468,6 +2225,16 @@ diff --git a/media/mojo/mojom/frame_interface_factory.mojom b/media/mojo/mojom/f
    // Binds a generic media frame-bound interface. This is to allow //content
    // embedders to provide additional interfaces.
    BindEmbedderReceiver(mojo_base.mojom.GenericPendingReceiver receiver);
+diff --git a/media/mojo/mojom/media_foundation_service.mojom b/media/mojo/mojom/media_foundation_service.mojom
+--- a/media/mojo/mojom/media_foundation_service.mojom
++++ b/media/mojo/mojom/media_foundation_service.mojom
+@@ -61,5 +61,6 @@
+   // `MediaFoundationService`.
+   GetService(
+       mojo_base.mojom.FilePath cdm_path,
++      mojo_base.mojom.FilePath? legacy_playready_store,
+       pending_receiver<MediaFoundationService> receiver);
+ };
 diff --git a/media/mojo/mojom/renderer_extensions.mojom b/media/mojo/mojom/renderer_extensions.mojom
 --- a/media/mojo/mojom/renderer_extensions.mojom
 +++ b/media/mojo/mojom/renderer_extensions.mojom
@@ -1544,6 +2311,53 @@ diff --git a/media/mojo/mojom/renderer_extensions.mojom b/media/mojo/mojom/rende
  };
  
  // This interface is used by the browser to determine if there are any renderers
+diff --git a/media/mojo/services/media_foundation_mojo_media_client.cc b/media/mojo/services/media_foundation_mojo_media_client.cc
+--- a/media/mojo/services/media_foundation_mojo_media_client.cc
++++ b/media/mojo/services/media_foundation_mojo_media_client.cc
+@@ -14,7 +14,9 @@
+ 
+ namespace media {
+ 
+-MediaFoundationMojoMediaClient::MediaFoundationMojoMediaClient() {
++MediaFoundationMojoMediaClient::MediaFoundationMojoMediaClient(
++    base::FilePath legacy_playready_store)
++    : legacy_playready_store_(std::move(legacy_playready_store)) {
+   DVLOG_FUNC(1);
+ }
+ 
+@@ -46,7 +48,8 @@
+     mojom::FrameInterfaceFactory* frame_interfaces) {
+   DVLOG_FUNC(1);
+   return std::make_unique<MediaFoundationCdmFactory>(
+-      std::make_unique<MojoCdmHelper>(frame_interfaces));
++      std::make_unique<MojoCdmHelper>(frame_interfaces),
++      legacy_playready_store_);
+ }
+ 
+ }  // namespace media
+diff --git a/media/mojo/services/media_foundation_mojo_media_client.h b/media/mojo/services/media_foundation_mojo_media_client.h
+--- a/media/mojo/services/media_foundation_mojo_media_client.h
++++ b/media/mojo/services/media_foundation_mojo_media_client.h
+@@ -17,7 +17,8 @@
+ // process hosting MediaFoundationRenderer and MediaFoundationCdm.
+ class MediaFoundationMojoMediaClient final : public MojoMediaClient {
+  public:
+-  MediaFoundationMojoMediaClient();
++  explicit MediaFoundationMojoMediaClient(base::FilePath legacy_playready_store);
++
+ 
+   MediaFoundationMojoMediaClient(const MediaFoundationMojoMediaClient&) =
+       delete;
+@@ -40,6 +41,9 @@
+           renderer_extension_receiver) override;
+   std::unique_ptr<CdmFactory> CreateCdmFactory(
+       mojom::FrameInterfaceFactory* frame_interfaces) override;
++
++ private:
++  const base::FilePath legacy_playready_store_;
+ };
+ 
+ }  // namespace media
 diff --git a/media/mojo/services/media_foundation_renderer_wrapper.cc b/media/mojo/services/media_foundation_renderer_wrapper.cc
 --- a/media/mojo/services/media_foundation_renderer_wrapper.cc
 +++ b/media/mojo/services/media_foundation_renderer_wrapper.cc
@@ -1751,7 +2565,21 @@ diff --git a/media/mojo/services/media_foundation_service.cc b/media/mojo/servic
  #include "media/cdm/win/media_foundation_cdm_module.h"
  #include "media/cdm/win/media_foundation_cdm_util.h"
  #include "media/media_buildflags.h"
-@@ -560,6 +564,51 @@
+@@ -550,8 +554,12 @@
+ 
+ MediaFoundationService::MediaFoundationService(
+     bool is_os_cdm,
++    const std::optional<base::FilePath>& legacy_playready_store,
+     mojo::PendingReceiver<mojom::MediaFoundationService> receiver)
+-    : receiver_(this, std::move(receiver)), is_os_cdm_(is_os_cdm) {
++    : receiver_(this, std::move(receiver)),
++      mojo_media_client_(legacy_playready_store.value_or(base::FilePath())),
++      is_os_cdm_(is_os_cdm),
++      is_legacy_service_(legacy_playready_store.has_value()) {
+   DVLOG(1) << __func__;
+   mojo_media_client_.Initialize();
+ }
+@@ -560,6 +568,51 @@
    DVLOG(1) << __func__;
  }
  
@@ -1803,13 +2631,13 @@ diff --git a/media/mojo/services/media_foundation_service.cc b/media/mojo/servic
  void MediaFoundationService::IsKeySystemSupported(
      const std::string& key_system,
      IsKeySystemSupportedCallback callback) {
-@@ -568,6 +617,21 @@
+@@ -568,6 +621,21 @@
    SCOPED_UMA_HISTOGRAM_TIMER(
        "Media.EME.MediaFoundationService.IsKeySystemSupported");
  
 +  if (key_system == kLegacyPlayReadyKeySystem) {
 +    CdmCapabilityOrStatus capability =
-+        is_os_cdm_
++        is_os_cdm_ && is_legacy_service_
 +            ? ProbeLegacyPlayReady()
 +            : CdmCapabilityOrStatus(base::unexpected(
 +                  CdmCapabilityQueryStatus::kUnsupportedKeySystem));
@@ -1825,6 +2653,88 @@ diff --git a/media/mojo/services/media_foundation_service.cc b/media/mojo/servic
    ComPtr<IMFContentDecryptionModuleFactory> cdm_factory;
    HRESULT hresult = MediaFoundationCdmModule::GetInstance()->GetCdmFactory(
        key_system, cdm_factory);
+diff --git a/media/mojo/services/media_foundation_service.h b/media/mojo/services/media_foundation_service.h
+--- a/media/mojo/services/media_foundation_service.h
++++ b/media/mojo/services/media_foundation_service.h
+@@ -5,6 +5,9 @@
+ #ifndef MEDIA_MOJO_SERVICES_MEDIA_FOUNDATION_SERVICE_H_
+ #define MEDIA_MOJO_SERVICES_MEDIA_FOUNDATION_SERVICE_H_
+ 
++#include <optional>
++
++#include "base/files/file_path.h"
+ #include "base/files/file_path.h"
+ #include "base/functional/callback.h"
+ #include "base/win/scoped_com_initializer.h"
+@@ -31,6 +34,7 @@
+   // ensure the process is sandboxed.
+   explicit MediaFoundationService(
+       bool is_os_cdm,
++      const std::optional<base::FilePath>& legacy_playready_store,
+       mojo::PendingReceiver<mojom::MediaFoundationService> receiver);
+   MediaFoundationService(const MediaFoundationService&) = delete;
+   MediaFoundationService operator=(const MediaFoundationService&) = delete;
+@@ -57,6 +61,7 @@
+   // This type of CDM does not usually have a CDM path since the implementation
+   // is usually provided by the OS through a particular framework.
+   bool is_os_cdm_;
++  const bool is_legacy_service_;
+ };
+ 
+ }  // namespace media
+diff --git a/media/mojo/services/media_foundation_service_broker.cc b/media/mojo/services/media_foundation_service_broker.cc
+--- a/media/mojo/services/media_foundation_service_broker.cc
++++ b/media/mojo/services/media_foundation_service_broker.cc
+@@ -29,6 +29,7 @@
+ 
+ void MediaFoundationServiceBroker::GetService(
+     const base::FilePath& cdm_path,
++    const std::optional<base::FilePath>& legacy_playready_store,
+     mojo::PendingReceiver<mojom::MediaFoundationService> service_receiver) {
+   DVLOG(1) << __func__ << ": cdm_path=" << cdm_path;
+ 
+@@ -37,11 +38,20 @@
+     return;
+   }
+ 
+-  bool success = MediaFoundationCdmModule::GetInstance()->Initialize(cdm_path);
++  if (legacy_playready_store &&
++      (!cdm_path.empty() ||
++       (!legacy_playready_store->empty() &&
++        (!legacy_playready_store->IsAbsolute() ||
++         legacy_playready_store->ReferencesParent())))) {
++    return;
++  }
++  const bool success =
++      MediaFoundationCdmModule::GetInstance()->Initialize(cdm_path);
+   std::move(ensure_sandboxed_cb_).Run();
+ 
+   media_foundation_service_ = std::make_unique<MediaFoundationService>(
+-      /*is_os_cdm=*/cdm_path.empty(), std::move(service_receiver));
++      /*is_os_cdm=*/cdm_path.empty(), legacy_playready_store,
++      std::move(service_receiver));
+ 
+   DVLOG(1) << __func__ << ": success=" << success;
+   if (!success) {
+diff --git a/media/mojo/services/media_foundation_service_broker.h b/media/mojo/services/media_foundation_service_broker.h
+--- a/media/mojo/services/media_foundation_service_broker.h
++++ b/media/mojo/services/media_foundation_service_broker.h
+@@ -5,6 +5,7 @@
+ #ifndef MEDIA_MOJO_SERVICES_MEDIA_FOUNDATION_SERVICE_BROKER_H_
+ #define MEDIA_MOJO_SERVICES_MEDIA_FOUNDATION_SERVICE_BROKER_H_
+ 
++#include <optional>
+ #include <memory>
+ 
+ #include "base/files/file_path.h"
+@@ -39,6 +40,7 @@
+   void UpdateGpuInfo(const gpu::GPUInfo& gpu_info,
+                      UpdateGpuInfoCallback callback) final;
+   void GetService(const base::FilePath& cdm_path,
++                  const std::optional<base::FilePath>& legacy_playready_store,
+                   mojo::PendingReceiver<mojom::MediaFoundationService>
+                       service_receiver) final;
+ 
 diff --git a/media/mojo/services/mojo_cdm_helper_unittest.cc b/media/mojo/services/mojo_cdm_helper_unittest.cc
 --- a/media/mojo/services/mojo_cdm_helper_unittest.cc
 +++ b/media/mojo/services/mojo_cdm_helper_unittest.cc
