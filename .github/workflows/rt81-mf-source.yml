@@ -8,6 +8,7 @@ on:
       - deps/test-rt81-mf-bytestream.cc
       - deps/rt81-test.mp4
       - deps/rt81-test-fragments.mp4
+      - deps/rt81-native-mse-cenc.mp4
       - deps/rt81-test-audio.mp4
       - deps/rt81-test-video-cenc.mp4
 
@@ -119,3 +120,13 @@ jobs:
           $audio = Join-Path $env:GITHUB_WORKSPACE 'deps/rt81-test-audio.mp4'
           & ./rt81-mf-bytestream.exe '--append-native-mse' $video $audio
           if ($LASTEXITCODE -ne 0) { throw "Native MSE append check failed with exit $LASTEXITCODE" }
+
+      - name: Append synthetic CENC fragments to the native protected media engine
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          Set-Location -LiteralPath $env:RUNNER_TEMP
+          $video = Join-Path $env:GITHUB_WORKSPACE 'deps/rt81-native-mse-cenc.mp4'
+          $audio = Join-Path $env:GITHUB_WORKSPACE 'deps/rt81-test-audio.mp4'
+          & ./rt81-mf-bytestream.exe '--append-encrypted-mse' $video $audio
+          if ($LASTEXITCODE -ne 0) { throw "Native CENC MSE check failed with exit $LASTEXITCODE" }

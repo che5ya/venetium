@@ -652,7 +652,8 @@ HRESULT ReadBufferedEnd(IMFSourceBuffer* buffer, double* end) {
 
 HRESULT AppendNativeMseTracks(IMFMediaSourceExtension* mse,
                              const wchar_t* video_path,
-                             const wchar_t* audio_path) {
+                             const wchar_t* audio_path,
+                             DWORD second_fragment_offset) {
   auto video_notify = Make<NativeBufferNotify>();
   auto audio_notify = Make<NativeBufferNotify>();
   if (!video_notify || !video_notify->valid() || !audio_notify ||
@@ -681,7 +682,7 @@ HRESULT AppendNativeMseTracks(IMFMediaSourceExtension* mse,
   if (FAILED(hr))
     return hr;
   const DWORD video_size = static_cast<DWORD>(video_info.cbSize.QuadPart);
-  if (video_size <= kSecondFragmentOffset)
+  if (video_size <= second_fragment_offset)
     return E_INVALIDARG;
 
   ComPtr<IStream> audio_input;
@@ -700,7 +701,7 @@ HRESULT AppendNativeMseTracks(IMFMediaSourceExtension* mse,
 
   hr = CheckResult("Append the H.264 initialization and first fragment",
                    video_notify->Append(video.Get(), video_input.Get(),
-                                        kSecondFragmentOffset));
+                                        second_fragment_offset));
   if (FAILED(hr))
     return hr;
   double first_end = 0;
@@ -709,7 +710,7 @@ HRESULT AppendNativeMseTracks(IMFMediaSourceExtension* mse,
     return hr;
   hr = CheckResult("Append the remaining H.264 fragments",
                    video_notify->Append(video.Get(), video_input.Get(),
-                                        video_size - kSecondFragmentOffset));
+                                        video_size - second_fragment_offset));
   if (FAILED(hr))
     return hr;
   double last_end = 0;
@@ -728,7 +729,8 @@ HRESULT AppendNativeMseTracks(IMFMediaSourceExtension* mse,
 }
 
 HRESULT AttachNativeMseToEngine(const wchar_t* video = nullptr,
-                                const wchar_t* audio = nullptr) {
+                                const wchar_t* audio = nullptr,
+                                bool encrypted = false) {
   ComPtr<IMFMediaEngineClassFactoryEx> factory;
   HRESULT hr = CoCreateInstance(CLSID_MFMediaEngineClassFactory, nullptr,
                                 CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
@@ -801,10 +803,15 @@ HRESULT AttachNativeMseToEngine(const wchar_t* video = nullptr,
     }
   }
   if (SUCCEEDED(hr) && video && audio) {
-    hr = AppendNativeMseTracks(mse.Get(), video, audio);
-    if (SUCCEEDED(hr))
+    // The encrypted fixture has a separate auxiliary encryption table
+    // per fragment. Only inspect its queued ranges without acquiring keys.
+    constexpr DWORD kEncryptedSecondFragmentOffset = 1762;
+    const DWORD second_fragment_offset =
+        encrypted ? kEncryptedSecondFragmentOffset : kSecondFragmentOffset;
+    hr = AppendNativeMseTracks(mse.Get(), video, audio, second_fragment_offset);
+    if (SUCCEEDED(hr) && !encrypted)
       hr = WaitForEngineMetadata(engine.Get(), *engine_notify.Get());
-    if (SUCCEEDED(hr)) {
+    if (SUCCEEDED(hr) && !encrypted) {
       std::printf("Native MSE engine reports video: %s, audio: %s\n",
                   engine->HasVideo() ? "yes" : "no",
                   engine->HasAudio() ? "yes" : "no");
@@ -1042,8 +1049,11 @@ int wmain(int argc, wchar_t** argv) {
                           std::wcscmp(argv[1], L"--aggregate-sources") == 0);
   const bool shared_file =
       argc == 4 && std::wcscmp(argv[1], L"--append-shared-file") == 0;
+  const bool native_mse_encrypted =
+      argc == 4 && std::wcscmp(argv[1], L"--append-encrypted-mse") == 0;
   const bool native_mse_tracks =
-      argc == 4 && std::wcscmp(argv[1], L"--append-native-mse") == 0;
+      native_mse_encrypted ||
+      (argc == 4 && std::wcscmp(argv[1], L"--append-native-mse") == 0);
   if (argc != 2 && argc != 3 && !aggregate && !shared_file && !native_mse_tracks)
     return 2;
   HRESULT hr = CheckResult("Initialize COM",
@@ -1053,8 +1063,13 @@ int wmain(int argc, wchar_t** argv) {
   hr = CheckResult("Start Media Foundation", MFStartup(MF_VERSION));
   if (SUCCEEDED(hr)) {
     if (native_mse_tracks) {
-      hr = CheckResult("Append independent H.264 and AAC tracks to native MSE",
-                       AttachNativeMseToEngine(argv[2], argv[3]));
+      if (native_mse_encrypted)
+        hr = CheckNativeAggregate(argv[2], argv[3], true);
+      if (SUCCEEDED(hr)) {
+        hr = CheckResult("Append independent H.264 and AAC tracks to native MSE",
+                         AttachNativeMseToEngine(argv[2], argv[3],
+                                                 native_mse_encrypted));
+      }
     } else if (shared_file) {
       hr = CheckResult("Read fragments from a growing file",
                        ReadSharedFileFragments(argv[2], argv[3]));
