@@ -1,3 +1,623 @@
+diff --git a/chrome/common/media/cdm_registration.cc b/chrome/common/media/cdm_registration.cc
+--- a/chrome/common/media/cdm_registration.cc
++++ b/chrome/common/media/cdm_registration.cc
+@@ -20,6 +20,7 @@
+ #include "components/cdm/common/buildflags.h"
+ #include "content/public/common/cdm_info.h"
+ #include "media/base/cdm_capability.h"
++#include "media/base/key_system_names.h"
+ #include "media/base/media_switches.h"
+ #include "media/cdm/cdm_type.h"
+ #include "media/cdm/clear_key_cdm_common.h"
+@@ -47,12 +48,12 @@
+ 
+ #if BUILDFLAG(IS_WIN)
+ #include "base/win/windows_version.h"
++#include "media/base/win/mf_feature_checks.h"
+ #endif  // BUILDFLAG(IS_WIN)
+ 
+ #if BUILDFLAG(ENABLE_PLAYREADY)
+ #include "base/file_version_info_win.h"
+ #include "components/cdm/common/playready_cdm_common.h"
+-#include "media/base/win/mf_feature_checks.h"
+ #endif  // BUILDFLAG(ENABLE_PLAYREADY)
+ 
+ namespace {
+@@ -343,6 +344,15 @@
+ #endif  // BUILDFLAG(ENABLE_LIBRARY_CDMS)
+ 
+ #if BUILDFLAG(IS_WIN)
++void AddLegacyPlayReady(std::vector<content::CdmInfo>* cdms) {
++  if (media::SupportLegacyPlayReadyOnWinRT()) {
++    cdms->emplace_back(media::kLegacyPlayReadyKeySystem,
++                       Robustness::kSoftwareSecure, std::nullopt,
++                       /*supports_sub_key_systems=*/false, "Windows PlayReady",
++                       media::kLegacyPlayReadyCdmType, base::FilePath());
++  }
++}
++
+ #if BUILDFLAG(ENABLE_PLAYREADY)
+ void AddPlayReady(std::vector<content::CdmInfo>* cdms) {
+   DVLOG(1) << __func__;
+@@ -423,6 +433,7 @@
+ #endif
+ 
+ #if BUILDFLAG(IS_WIN)
++  AddLegacyPlayReady(cdms);
+ #if BUILDFLAG(ENABLE_PLAYREADY)
+   AddPlayReady(cdms);
+ #endif
+diff --git a/components/cdm/renderer/key_system_support_update.cc b/components/cdm/renderer/key_system_support_update.cc
+--- a/components/cdm/renderer/key_system_support_update.cc
++++ b/components/cdm/renderer/key_system_support_update.cc
+@@ -26,6 +26,7 @@
+ #include "media/base/eme_constants.h"
+ #include "media/base/key_system_capability.h"
+ #include "media/base/key_system_info.h"
++#include "media/base/key_system_names.h"
+ #include "media/base/media_switches.h"
+ #include "media/base/video_codecs.h"
+ #include "media/cdm/clear_key_cdm_common.h"
+@@ -45,9 +46,12 @@
+ #include "components/cdm/common/playready_cdm_common.h"
+ #include "components/cdm/renderer/playready_key_system_info.h"
+ #include "media/base/supported_types.h"
+-#include "media/base/win/mf_feature_checks.h"
+ #endif  // BUILDFLAG(ENABLE_PLAYREADY)
+ 
++#if BUILDFLAG(IS_WIN)
++#include "media/base/win/mf_feature_checks.h"
++#endif
++
+ using media::CdmSessionType;
+ using media::EmeFeatureSupport;
+ using media::KeySystemInfo;
+@@ -459,6 +463,81 @@
+ }
+ 
+ #if BUILDFLAG(IS_WIN)
++class LegacyPlayReadyKeySystemInfo final : public media::KeySystemInfo {
++ public:
++  explicit LegacyPlayReadyKeySystemInfo(SupportedCodecs codecs)
++      : codecs_(codecs) {}
++
++  std::string GetBaseKeySystemName() const override {
++    return media::kLegacyPlayReadyKeySystem;
++  }
++
++  bool IsSupportedInitDataType(
++      media::EmeInitDataType init_data_type) const override {
++    return init_data_type == media::EmeInitDataType::CENC;
++  }
++
++  media::EmeConfig::Rule GetEncryptionSchemeConfigRule(
++      media::EncryptionScheme encryption_scheme) const override {
++    if (encryption_scheme == media::EncryptionScheme::kCenc) {
++      return media::EmeConfig::SupportedRule();
++    }
++    return media::EmeConfig::UnsupportedRule();
++  }
++
++  SupportedCodecs GetSupportedCodecs() const override { return codecs_; }
++
++  media::EmeConfig::Rule GetRobustnessConfigRule(
++      const std::string& key_system,
++      media::EmeMediaType media_type,
++      const std::string& requested_robustness,
++      const bool* hw_secure_requirement) const override {
++    if (requested_robustness.empty() &&
++        (!hw_secure_requirement || !*hw_secure_requirement)) {
++      return media::EmeConfig{
++          .hw_secure_codecs = media::EmeConfigRuleState::kNotAllowed};
++    }
++    return media::EmeConfig::UnsupportedRule();
++  }
++
++  media::EmeConfig::Rule GetPersistentLicenseSessionSupport() const override {
++    return media::EmeConfig::UnsupportedRule();
++  }
++
++  EmeFeatureSupport GetPersistentStateSupport() const override {
++    return EmeFeatureSupport::ALWAYS_ENABLED;
++  }
++
++  EmeFeatureSupport GetDistinctiveIdentifierSupport() const override {
++    return EmeFeatureSupport::ALWAYS_ENABLED;
++  }
++
++ private:
++  const SupportedCodecs codecs_;
++};
++
++void AddLegacyPlayReady(const media::KeySystemCapability& capability,
++                        bool can_persist_data,
++                        KeySystemInfos* key_systems) {
++#if BUILDFLAG(USE_PROPRIETARY_CODECS)
++  if (!can_persist_data || !media::SupportLegacyPlayReadyOnWinRT() ||
++      !capability.sw_cdm_capability_or_status.has_value()) {
++    return;
++  }
++  const auto& supported = capability.sw_cdm_capability_or_status.value();
++  if (supported.video_codecs.contains(media::VideoCodec::kH264) &&
++      supported.session_types.contains(CdmSessionType::kTemporary) &&
++      supported.encryption_schemes.contains(media::EncryptionScheme::kCenc)) {
++    const SupportedCodecs codecs =
++        media::EME_CODEC_AVC1 |
++        (supported.audio_codecs.contains(media::AudioCodec::kAAC)
++             ? media::EME_CODEC_AAC
++             : media::EME_CODEC_NONE);
++    key_systems->push_back(std::make_unique<LegacyPlayReadyKeySystemInfo>(codecs));
++  }
++#endif  // BUILDFLAG(USE_PROPRIETARY_CODECS)
++}
++
+ #if BUILDFLAG(ENABLE_PLAYREADY)
+ void AddPlayReady(const media::KeySystemCapability& capability,
+                   bool can_persist_data,
+@@ -609,6 +688,10 @@
+     }
+ 
+ #if BUILDFLAG(IS_WIN)
++    if (key_system == media::kLegacyPlayReadyKeySystem) {
++      AddLegacyPlayReady(capability, can_persist_data, &key_systems);
++      continue;
++    }
+ #if BUILDFLAG(ENABLE_PLAYREADY)
+     if (key_system == kPlayReadyKeySystemRecommendationDefault) {
+       AddPlayReady(capability, can_persist_data, &key_systems);
+diff --git a/content/browser/media/cdm_registry_impl.cc b/content/browser/media/cdm_registry_impl.cc
+--- a/content/browser/media/cdm_registry_impl.cc
++++ b/content/browser/media/cdm_registry_impl.cc
+@@ -565,7 +565,14 @@
+   }
+ 
+ #if BUILDFLAG(IS_WIN)
+-  if (robustness == CdmInfo::Robustness::kHardwareSecure) {
++  if (key_system == media::kLegacyPlayReadyKeySystem &&
++      robustness == CdmInfo::Robustness::kSoftwareSecure) {
++    auto cdm_info = GetCdmInfo(key_system, robustness);
++    DCHECK(cdm_info && !cdm_info->capability);
++    GetMediaFoundationServiceCdmCapability(
++        key_system, cdm_info->type, cdm_info->path,
++        /*is_hw_secure=*/false, std::move(cdm_capability_cb));
++  } else if (robustness == CdmInfo::Robustness::kHardwareSecure) {
+     auto cdm_info =
+         GetCdmInfo(key_system, CdmInfo::Robustness::kHardwareSecure);
+     DCHECK(cdm_info && !cdm_info->capability);
+diff --git a/content/browser/media/content_protection_window.cc b/content/browser/media/content_protection_window.cc
+--- a/content/browser/media/content_protection_window.cc
++++ b/content/browser/media/content_protection_window.cc
+@@ -11,6 +11,7 @@
+ #include "content/public/browser/render_widget_host_view.h"
+ #include "ui/aura/window.h"
+ #include "ui/aura/window_tree_host.h"
++#include "ui/display/screen.h"
+ 
+ namespace content {
+ 
+@@ -60,7 +61,8 @@
+ 
+ // static
+ ContentProtectionWindowOrStatus ContentProtectionWindow::Create(
+-    RenderFrameHost* render_frame_host) {
++    RenderFrameHost* render_frame_host,
++    Mode mode) {
+   if (!EnsureWindowClassRegistered()) {
+     return base::unexpected(
+         ContentProtectionWindowStatus::kClassRegistrationFailed);
+@@ -98,10 +100,14 @@
+   // It is intentionally not `WS_VISIBLE`: Media Foundation only reads the
+   // HWND's monitor, so it does not need to be visible.
+   RECT client_rect = {};
+-  ::GetClientRect(parent, &client_rect);
++  DWORD extended_style = WS_EX_NOPARENTNOTIFY;
++  if (mode == Mode::kAdapterSelection) {
++    ::GetClientRect(parent, &client_rect);
++    extended_style |= WS_EX_LAYERED | WS_EX_TRANSPARENT |
++                      WS_EX_NOREDIRECTIONBITMAP;
++  }
+   HWND hwnd = ::CreateWindowEx(
+-      WS_EX_NOPARENTNOTIFY | WS_EX_LAYERED | WS_EX_TRANSPARENT |
+-          WS_EX_NOREDIRECTIONBITMAP,
++      extended_style,
+       reinterpret_cast<wchar_t*>(g_content_protection_window_class), L"",
+       WS_CHILD | WS_DISABLED, /*x=*/0, /*y=*/0,
+       /*nWidth=*/client_rect.right, /*nHeight=*/client_rect.bottom, parent,
+@@ -112,13 +118,14 @@
+         ContentProtectionWindowStatus::kCreateWindowExFailed);
+   }
+ 
+-  return base::WrapUnique(new ContentProtectionWindow(hwnd, native_view));
++  return base::WrapUnique(new ContentProtectionWindow(hwnd, native_view, mode));
+ }
+ 
+ ContentProtectionWindow::ContentProtectionWindow(
+     HWND hwnd,
+-    aura::Window* observed_native_view)
+-    : observed_native_view_(observed_native_view), hwnd_(hwnd) {
++    aura::Window* observed_native_view,
++    Mode mode)
++    : observed_native_view_(observed_native_view), hwnd_(hwnd), mode_(mode) {
+   observed_native_view_->AddObserver(this);
+ }
+ 
+@@ -126,6 +133,38 @@
+   Cleanup();
+ }
+ 
++void ContentProtectionWindow::SetPlaybackBounds(
++    const gfx::Rect& video_rect_in_screen) {
++  DCHECK_EQ(mode_, Mode::kNativePlayback);
++  if (!hwnd_) {
++    return;
++  }
++
++  const HWND parent = ::GetParent(hwnd_);
++  auto* screen = display::Screen::Get();
++  if (!parent || !screen || video_rect_in_screen.IsEmpty() ||
++      !observed_native_view_->IsVisible() || !::IsWindowVisible(parent) ||
++      ::IsIconic(parent)) {
++    ::ShowWindow(hwnd_, SW_HIDE);
++    return;
++  }
++
++  if (!observed_native_view_->GetBoundsInScreen().Contains(video_rect_in_screen)) {
++    ::ShowWindow(hwnd_, SW_HIDE);
++    return;
++  }
++
++  const gfx::Rect pixels = screen->DIPToScreenRectInWindow(
++      observed_native_view_, video_rect_in_screen);
++  POINT origin = {pixels.x(), pixels.y()};
++  if (!::ScreenToClient(parent, &origin) ||
++      !::SetWindowPos(hwnd_, HWND_TOP, origin.x, origin.y,
++                      pixels.width(), pixels.height(),
++                      SWP_NOACTIVATE | SWP_SHOWWINDOW)) {
++    ::ShowWindow(hwnd_, SW_HIDE);
++  }
++}
++
+ void ContentProtectionWindow::OnWindowAddedToRootWindow(aura::Window* window) {
+   DCHECK_EQ(window, observed_native_view_);
+   // Fires when the observed `aura::Window` is attached to a root, including
+@@ -188,6 +227,11 @@
+   if (!hwnd_) {
+     return;
+   }
++  if (mode_ == Mode::kNativePlayback) {
++    // A change to the host invalidates a previously supplied screen rect.
++    ::ShowWindow(hwnd_, SW_HIDE);
++    return;
++  }
+   HWND parent = ::GetParent(hwnd_);
+   if (!parent) {
+     return;
+diff --git a/content/browser/media/content_protection_window.h b/content/browser/media/content_protection_window.h
+--- a/content/browser/media/content_protection_window.h
++++ b/content/browser/media/content_protection_window.h
+@@ -80,11 +80,14 @@
+ // Note: `render_frame_host` must outlive `this` class.
+ class CONTENT_EXPORT ContentProtectionWindow : public aura::WindowObserver {
+  public:
++  enum class Mode { kAdapterSelection, kNativePlayback };
++
+   // Attempts to create a `ContentProtectionWindow` for `render_frame_host`.
+   // Returns the new instance on success, or a `ContentProtectionWindowStatus`
+   // describing why creation failed.
+   static ContentProtectionWindowOrStatus Create(
+-      RenderFrameHost* render_frame_host);
++      RenderFrameHost* render_frame_host,
++      Mode mode = Mode::kAdapterSelection);
+ 
+   ContentProtectionWindow(const ContentProtectionWindow&) = delete;
+   ContentProtectionWindow& operator=(const ContentProtectionWindow&) = delete;
+@@ -95,8 +98,13 @@
+   // the observed aura window is destroyed before `this`.
+   HWND hwnd() const { return hwnd_; }
+ 
++  // Positions a playback window within the visible renderer view. Empty or
++  // out-of-view bounds hide the target to preserve browser UI hit testing.
++  void SetPlaybackBounds(const gfx::Rect& video_rect_in_screen);
++
+  private:
+-  ContentProtectionWindow(HWND hwnd, aura::Window* observed_native_view);
++  ContentProtectionWindow(HWND hwnd, aura::Window* observed_native_view,
++                          Mode mode);
+ 
+   // aura::WindowObserver:
+   void OnWindowAddedToRootWindow(aura::Window* window) override;
+@@ -120,8 +128,9 @@
+   // The outermost main frame's `aura::Window` (the RWHV's native view).
+   raw_ptr<aura::Window> observed_native_view_ = nullptr;
+ 
+-  // The browser-owned, hidden HWND.
++  // The browser-owned HWND. Adapter selection always keeps it hidden.
+   HWND hwnd_ = nullptr;
++  const Mode mode_;
+ };
+ 
+ }  // namespace content
+diff --git a/content/browser/media/key_system_support_win.cc b/content/browser/media/key_system_support_win.cc
+--- a/content/browser/media/key_system_support_win.cc
++++ b/content/browser/media/key_system_support_win.cc
+@@ -9,6 +9,8 @@
+ #include "content/browser/media/service_factory.h"
+ #include "media/base/cdm_capability.h"
+ #include "media/base/key_system_capability.h"
++#include "media/base/key_system_names.h"
++#include "media/base/win/mf_feature_checks.h"
+ #include "media/cdm/win/media_foundation_cdm.h"
+ #include "media/mojo/mojom/key_system_support.mojom.h"
+ #include "media/mojo/mojom/media_foundation_service.mojom.h"
+@@ -67,7 +69,9 @@
+     media::CdmCapabilityCB cdm_capability_cb) {
+   DVLOG(3) << __func__ << ": key_system=" << key_system
+            << ", is_hw_secure=" << is_hw_secure;
+-  if (!media::MediaFoundationCdm::IsAvailable()) {
++  const bool is_legacy = key_system == media::kLegacyPlayReadyKeySystem;
++  if (is_legacy ? is_hw_secure || !media::SupportLegacyPlayReadyOnWinRT()
++                : !media::MediaFoundationCdm::IsAvailable()) {
+     DVLOG(1) << "MediaFoundationCdm not available!";
+     std::move(cdm_capability_cb)
+         .Run(base::unexpected(
+diff --git a/content/browser/media/media_interface_proxy.cc b/content/browser/media/media_interface_proxy.cc
+--- a/content/browser/media/media_interface_proxy.cc
++++ b/content/browser/media/media_interface_proxy.cc
+@@ -24,6 +24,7 @@
+ #include "content/browser/media/media_web_contents_observer.h"
+ #include "content/browser/renderer_host/render_frame_host_delegate.h"
+ #include "content/browser/renderer_host/render_frame_host_impl.h"
++#include "content/public/browser/browser_context.h"
+ #include "content/public/browser/media_service.h"
+ #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/security_principal.h"
+@@ -33,6 +34,7 @@
+ #include "content/public/common/cdm_info.h"
+ #include "content/public/common/content_client.h"
+ #include "media/base/cdm_context.h"
++#include "media/base/key_system_names.h"
+ #include "media/cdm/cdm_type.h"
+ #include "media/media_buildflags.h"
+ #include "media/mojo/buildflags.h"
+@@ -42,7 +44,6 @@
+ #include "mojo/public/cpp/bindings/remote_set.h"
+ 
+ #if BUILDFLAG(ENABLE_MOJO_CDM)
+-#include "content/public/browser/browser_context.h"
+ #include "content/public/browser/provision_fetcher_impl.h"
+ #include "content/public/browser/render_process_host.h"
+ #include "content/public/browser/storage_partition.h"
+@@ -53,7 +54,6 @@
+ #include "base/feature_list.h"
+ #include "base/metrics/histogram_macros.h"
+ #include "content/browser/media/cdm_storage_manager.h"
+-#include "media/base/key_system_names.h"
+ #include "media/mojo/mojom/cdm_service.mojom.h"
+ #include "mojo/public/cpp/bindings/self_owned_receiver.h"
+ #endif  // BUILDFLAG(ENABLE_LIBRARY_CDMS)
+@@ -72,6 +72,7 @@
+ #include "media/base/media_switches.h"
+ #include "media/base/win/mf_feature_checks.h"
+ #include "media/cdm/win/media_foundation_cdm.h"
++#include "services/network/public/mojom/permissions_policy/permissions_policy_feature.mojom-shared.h"
+ #include "ui/display/screen.h"
+ #endif  // BUILDFLAG(IS_WIN)
+ 
+@@ -147,6 +148,37 @@
+   return *remote->get();
+ }
+ 
++#if BUILDFLAG(IS_WIN)
++class LegacyMediaPlaybackWindowImpl
++    : public media::mojom::LegacyMediaPlaybackWindow,
++      public WebContentsObserver {
++ public:
++  LegacyMediaPlaybackWindowImpl(
++      WebContents* web_contents,
++      std::unique_ptr<ContentProtectionWindow> window)
++      : WebContentsObserver(web_contents), window_(std::move(window)) {}
++
++  void SetBounds(const gfx::Rect& video_rect_in_screen) override {
++    video_rect_in_screen_ = video_rect_in_screen;
++    if (web_contents()) {
++      OnVisibilityChanged(web_contents()->GetVisibility());
++    }
++  }
++
++  void OnVisibilityChanged(Visibility visibility) override {
++    window_->SetPlaybackBounds(visibility == Visibility::VISIBLE
++                                    ? video_rect_in_screen_
++                                    : gfx::Rect());
++  }
++
++  void WebContentsDestroyed() override { window_->SetPlaybackBounds({}); }
++
++ private:
++  std::unique_ptr<ContentProtectionWindow> window_;
++  gfx::Rect video_rect_in_screen_;
++};
++#endif  // BUILDFLAG(IS_WIN)
++
+ class FrameInterfaceFactoryImpl : public media::mojom::FrameInterfaceFactory,
+                                   public WebContentsObserver {
+  public:
+@@ -264,6 +296,28 @@
+     std::move(callback).Run(
+         base::win::HandleToUint32(window ? window->hwnd() : nullptr));
+   }
++
++  void CreateLegacyMediaPlaybackWindow(
++      mojo::PendingReceiver<media::mojom::LegacyMediaPlaybackWindow> receiver,
++      CreateLegacyMediaPlaybackWindowCallback callback) override {
++#if defined(ARCH_CPU_ARMEL)
++    if (media::SupportLegacyPlayReadyOnWinRT() &&
++        render_frame_host_->IsActive() && playback_windows_.size() < 4) {
++      auto result = ContentProtectionWindow::Create(
++          render_frame_host_, ContentProtectionWindow::Mode::kNativePlayback);
++      if (result.has_value()) {
++        const uint32_t hwnd = base::win::HandleToUint32(result.value()->hwnd());
++        playback_windows_.Add(
++            std::make_unique<LegacyMediaPlaybackWindowImpl>(
++                web_contents(), std::move(result).value()),
++            std::move(receiver));
++        std::move(callback).Run(hwnd);
++        return;
++      }
++    }
++#endif  // defined(ARCH_CPU_ARMEL)
++    std::move(callback).Run(0u);
++  }
+ #endif  // BUILDFLAG(IS_WIN)
+ 
+   void BindEmbedderReceiver(mojo::GenericPendingReceiver receiver) override {
+@@ -285,6 +339,8 @@
+ 
+ #if BUILDFLAG(IS_WIN)
+   mojo::RemoteSet<media::mojom::MuteStateObserver> site_mute_observers_;
++  mojo::UniqueReceiverSet<media::mojom::LegacyMediaPlaybackWindow>
++      playback_windows_;
+ 
+   // `has_value()` indicates `ContentProtectionWindow::Create()` has been
+   // attempted. The inner pointer is null if creation failed. This prevents
+@@ -437,7 +493,8 @@
+ 
+   // For protected playback, the service should have already been initialized
+   // with a CDM path in CreateCdm().
+-  auto* factory = GetMediaFoundationServiceInterfaceFactory(base::FilePath());
++  auto* factory = GetMediaFoundationServiceInterfaceFactory(
++      base::FilePath(), use_legacy_playready_);
+   if (factory) {
+     factory->CreateMediaFoundationRenderer(
+         std::move(media_log_remote), std::move(receiver),
+@@ -486,6 +543,31 @@
+   // Fallback to use library CDM below.
+   ReportCdmTypeUMA(CrosCdmType::kChromeCdm);
+ #elif BUILDFLAG(IS_WIN)
++  if (cdm_config.key_system == media::kLegacyPlayReadyKeySystem) {
++    auto& frame = render_frame_host();
++    const auto info = CdmRegistryImpl::GetInstance()->GetCdmInfo(
++        cdm_config.key_system, CdmInfo::Robustness::kSoftwareSecure);
++    if (!media::SupportLegacyPlayReadyOnWinRT() || !info || !info->capability ||
++        !cdm_config.allow_distinctive_identifier ||
++        !cdm_config.allow_persistent_state || cdm_config.use_hw_secure_codecs ||
++        frame.GetBrowserContext()->IsOffTheRecord() ||
++        frame.GetLastCommittedOrigin().opaque() ||
++        !frame.IsFeatureEnabled(
++            network::mojom::PermissionsPolicyFeature::kEncryptedMedia)) {
++      std::move(callback).Run(mojo::NullRemote(), nullptr,
++                              media::CreateCdmStatus::kInvalidCdmConfig);
++      return;
++    }
++    auto* factory = GetMediaFoundationServiceInterfaceFactory(
++        base::FilePath(), /*use_legacy_playready=*/true);
++    if (factory) {
++      factory->CreateCdm(cdm_config, std::move(callback));
++      return;
++    }
++    std::move(callback).Run(mojo::NullRemote(), nullptr,
++                            media::CreateCdmStatus::kCdmFactoryCreationFailed);
++    return;
++  }
+   if (ShouldUseMediaFoundationServiceForCdm(cdm_config)) {
+     if (!cdm_config.allow_distinctive_identifier ||
+         !cdm_config.allow_persistent_state) {
+@@ -546,30 +628,43 @@
+ #if BUILDFLAG(IS_WIN)
+ media::mojom::InterfaceFactory*
+ MediaInterfaceProxy::GetMediaFoundationServiceInterfaceFactory(
+-    const base::FilePath& cdm_path) {
++    const base::FilePath& cdm_path,
++    bool use_legacy_playready) {
+   DVLOG(3) << __func__ << ": this=" << this << ", cdm_path=" << cdm_path;
+   DCHECK(thread_checker_.CalledOnValidThread());
+ 
+   // TODO(xhwang): Also check protected media identifier content setting.
+-  if (!media::SupportMediaFoundationPlayback()) {
++  const bool supported = use_legacy_playready
++                             ? media::SupportLegacyPlayReadyOnWinRT()
++                             : media::SupportMediaFoundationPlayback();
++  if (!supported) {
+     DLOG(ERROR) << "Media foundation encrypted or clear playback not supported";
+     return nullptr;
+   }
+ 
+-  if (!mf_interface_factory_remote_)
+-    ConnectToMediaFoundationService(cdm_path);
++  if (mf_interface_factory_remote_ &&
++      use_legacy_playready != use_legacy_playready_) {
++    return nullptr;
++  }
++  if (!mf_interface_factory_remote_) {
++    ConnectToMediaFoundationService(cdm_path, use_legacy_playready);
++  }
+ 
+   return mf_interface_factory_remote_.get();
+ }
+ 
+ void MediaInterfaceProxy::ConnectToMediaFoundationService(
+-    const base::FilePath& cdm_path) {
++    const base::FilePath& cdm_path,
++    bool use_legacy_playready) {
+   DVLOG(1) << __func__ << ": this=" << this << ", cdm_path=" << cdm_path;
+   DCHECK(!mf_interface_factory_remote_);
+ 
+-  // Passing an empty CdmType since it is not needed in this scenario.
++  use_legacy_playready_ = use_legacy_playready;
++  // The legacy engine has a distinct process key and no external CDM library.
++  const auto cdm_type =
++      use_legacy_playready ? media::kLegacyPlayReadyCdmType : media::CdmType();
+   auto& mf_service = GetMediaFoundationService(
+-      media::CdmType(), render_frame_host().GetBrowserContext(),
++      cdm_type, render_frame_host().GetBrowserContext(),
+       render_frame_host()
+           .GetSiteInstance()
+           ->GetSecurityPrincipal()
+diff --git a/content/browser/media/media_interface_proxy.h b/content/browser/media/media_interface_proxy.h
+--- a/content/browser/media/media_interface_proxy.h
++++ b/content/browser/media/media_interface_proxy.h
+@@ -131,13 +131,15 @@
+   // Gets the InterfaceFactory from MediaFoundationService. May return null if
+   // MediaFoundationService cannot be used or connection failed.
+   InterfaceFactory* GetMediaFoundationServiceInterfaceFactory(
+-      const base::FilePath& cdm_path);
++      const base::FilePath& cdm_path, bool use_legacy_playready = false);
+ 
+-  void ConnectToMediaFoundationService(const base::FilePath& cdm_path);
++  void ConnectToMediaFoundationService(const base::FilePath& cdm_path,
++                                       bool use_legacy_playready);
+   bool ShouldUseMediaFoundationServiceForCdm(
+       const media::CdmConfig& cdm_config);
+ 
+   mojo::Remote<media::mojom::InterfaceFactory> mf_interface_factory_remote_;
++  bool use_legacy_playready_ = false;
+ #endif  // BUILDFLAG(IS_WIN)
+ 
+   mojo::UniqueReceiverSet<media::mojom::FrameInterfaceFactory> frame_factories_;
+diff --git a/content/renderer/media/media_factory.cc b/content/renderer/media/media_factory.cc
+--- a/content/renderer/media/media_factory.cc
++++ b/content/renderer/media/media_factory.cc
+@@ -633,11 +633,17 @@
+ 
+   // Only use MediaFoundationRenderer when MediaFoundationCdm is available or
+   // MediaFoundation for Clear is supported.
+-  if (media::MediaFoundationCdm::IsAvailable() || use_mf_for_clear) {
++  const bool use_rt_legacy_playready = media::SupportLegacyPlayReadyOnWinRT();
++  if (media::MediaFoundationCdm::IsAvailable() || use_mf_for_clear ||
++      use_rt_legacy_playready) {
+     auto dcomp_texture_creation_cb =
+-        base::BindRepeating(&DCOMPTextureWrapperImpl::Create,
+-                            render_thread->GetDCOMPTextureFactory(),
+-                            render_thread->GetMediaSequencedTaskRunner());
++        use_rt_legacy_playready
++            ? base::BindRepeating([]() -> std::unique_ptr<media::DCOMPTextureWrapper> {
++                return nullptr;
++              })
++            : base::BindRepeating(&DCOMPTextureWrapperImpl::Create,
++                                  render_thread->GetDCOMPTextureFactory(),
++                                  render_thread->GetMediaSequencedTaskRunner());
+ 
+     mojo::Remote<media::mojom::MediaFoundationRendererNotifier>
+         media_foundation_renderer_notifier;
 diff --git a/media/base/BUILD.gn b/media/base/BUILD.gn
 --- a/media/base/BUILD.gn
 +++ b/media/base/BUILD.gn
@@ -10,320 +630,62 @@ diff --git a/media/base/BUILD.gn b/media/base/BUILD.gn
      "limiting_audio_queue.cc",
      "limiting_audio_queue.h",
      "limits.h",
-diff --git a/media/base/legacy_mse_input.cc b/media/base/legacy_mse_input.cc
-new file mode 100644
---- /dev/null
-+++ b/media/base/legacy_mse_input.cc
-@@ -0,0 +1,185 @@
-+// Copyright 2026 The Chromium Authors
-+// Use of this source code is governed by a BSD-style license that can be
-+// found in the LICENSE file.
+diff --git a/media/base/cdm_context.cc b/media/base/cdm_context.cc
+--- a/media/base/cdm_context.cc
++++ b/media/base/cdm_context.cc
+@@ -39,6 +39,14 @@
+ CdmContext::GetMediaFoundationCdmProxy() {
+   return nullptr;
+ }
 +
-+#include "media/base/legacy_mse_input.h"
-+
-+#include <utility>
-+
-+#include "base/strings/strcat.h"
-+#include "base/task/bind_post_task.h"
-+
-+namespace media {
-+namespace {
-+
-+constexpr size_t kMaxAppendSize = 16 * 1024 * 1024;
-+constexpr size_t kMaxQueuedBytes = 32 * 1024 * 1024;
-+constexpr size_t kMaxQueuedOperations = 512;
-+constexpr size_t kMaxSourceBuffers = 8;
-+
-+}  // namespace
-+
-+LegacyMseInput::LegacyMseInput() = default;
-+LegacyMseInput::~LegacyMseInput() = default;
-+
-+bool LegacyMseInput::Attach(base::RepeatingClosure ready_cb) {
-+  base::AutoLock auto_lock(lock_);
-+  if (!ready_cb || ready_cb_ || failed_ || consumed_input_) {
-+    return false;
-+  }
-+  ready_cb_ = base::BindPostTaskToCurrentDefault(std::move(ready_cb));
-+  if (!operations_.empty()) {
-+    ready_cb_.Run();
-+  }
-+  return true;
++HRESULT CdmContext::BindLegacyMediaFoundationKeys(IMFMediaEngine* engine) {
++  return E_NOINTERFACE;
 +}
 +
-+void LegacyMseInput::Detach() {
-+  base::AutoLock auto_lock(lock_);
-+  ready_cb_.Reset();
-+  if (consumed_input_) {
-+    InvalidateLocked();
-+  }
++bool CdmContext::RequiresNativeMediaFoundationSource() const {
++  return false;
 +}
+ #endif
+ 
+ #if BUILDFLAG(IS_ANDROID)
+diff --git a/media/base/cdm_context.h b/media/base/cdm_context.h
+--- a/media/base/cdm_context.h
++++ b/media/base/cdm_context.h
+@@ -16,6 +16,8 @@
+ 
+ #if BUILDFLAG(IS_WIN)
+ #include "media/base/win/media_foundation_cdm_proxy.h"
 +
-+LegacyMseInput::ReadResult LegacyMseInput::TakeNext() {
-+  base::AutoLock auto_lock(lock_);
-+  if (failed_) {
-+    return {.operation = std::nullopt, .failed = true};
-+  }
-+  if (!ready_cb_ || operations_.empty()) {
-+    return {};
-+  }
-+  auto op = std::move(operations_.front());
-+  operations_.pop_front();
-+  if (const auto* append = std::get_if<Append>(&op)) {
-+    queued_bytes_ -= append->data.size();
-+  }
-+  consumed_input_ = true;
-+  return {.operation = std::move(op)};
-+}
++struct IMFMediaEngine;
+ #endif
+ 
+ #if BUILDFLAG(IS_CHROMEOS)
+@@ -106,6 +108,13 @@
+   // use in a Media Foundation rendering pipeline. Returns nullptr if the CDM is
+   // in an invalid state or if MediaFoundationCdmProxy is not available.
+   virtual scoped_refptr<MediaFoundationCdmProxy> GetMediaFoundationCdmProxy();
 +
-+size_t LegacyMseInput::GetMemoryUsage() const {
-+  base::AutoLock auto_lock(lock_);
-+  return queued_bytes_;
-+}
++  // Binds the OS keys owned by a legacy PlayReady CDM to its protected engine.
++  // Called on the CDM service sequence with a CdmContextRef held by the
++  // renderer service. A CDM without legacy keys returns E_NOINTERFACE.
++  virtual HRESULT BindLegacyMediaFoundationKeys(IMFMediaEngine* engine);
++  // Can be called through the renderer's proxy to select the source.
++  virtual bool RequiresNativeMediaFoundationSource() const;
+ #endif
+ 
+ #if BUILDFLAG(IS_ANDROID)
+diff --git a/media/base/key_system_names.h b/media/base/key_system_names.h
+--- a/media/base/key_system_names.h
++++ b/media/base/key_system_names.h
+@@ -11,6 +11,8 @@
+ 
+ namespace media {
+ 
++inline constexpr char kLegacyPlayReadyKeySystem[] = "com.microsoft.playready";
 +
-+void LegacyMseInput::RecordAdd(std::string_view id,
-+                                std::string_view content_type,
-+                                std::string_view codecs) {
-+  base::AutoLock auto_lock(lock_);
-+  if (failed_) {
-+    return;
-+  }
-+  if (buffers_.size() >= kMaxSourceBuffers ||
-+      (content_type != "audio/mp4" && content_type != "video/mp4") ||
-+      codecs.size() > 450 || next_id_ == 0) {
-+    InvalidateLocked();
-+    return;
-+  }
-+
-+  const uint32_t buffer_id = next_id_++;
-+  buffers_.emplace(std::string(id), Buffer{buffer_id});
-+  std::string mime = codecs.empty()
-+                         ? std::string(content_type)
-+                         : base::StrCat({content_type, "; codecs=\"", codecs,
-+                                         "\""});
-+  QueueLocked(AddBuffer{buffer_id, std::move(mime)});
-+}
-+
-+void LegacyMseInput::RecordRemoveBuffer(std::string_view id) {
-+  base::AutoLock auto_lock(lock_);
-+  auto found = buffers_.find(id);
-+  if (found != buffers_.end()) {
-+    const uint32_t buffer_id = found->second.id;
-+    buffers_.erase(found);
-+    QueueLocked(RemoveBuffer{buffer_id});
-+  }
-+}
-+
-+void LegacyMseInput::RecordAbort(std::string_view id) {
-+  base::AutoLock auto_lock(lock_);
-+  const auto found = buffers_.find(id);
-+  if (found != buffers_.end()) {
-+    QueueLocked(AbortBuffer{found->second.id});
-+  }
-+}
-+
-+void LegacyMseInput::RecordMode(std::string_view id, bool sequence_mode) {
-+  base::AutoLock auto_lock(lock_);
-+  const auto found = buffers_.find(id);
-+  if (found != buffers_.end()) {
-+    found->second.sequence_mode = sequence_mode;
-+  }
-+}
-+
-+void LegacyMseInput::RecordAppend(std::string_view id,
-+                                  const std::optional<AppendSettings>& settings,
-+                                  base::span<const uint8_t> data) {
-+  base::AutoLock auto_lock(lock_);
-+  if (failed_) {
-+    return;
-+  }
-+  const auto found = buffers_.find(id);
-+  if (!settings || found == buffers_.end() || data.size() > kMaxAppendSize ||
-+      data.size() > kMaxQueuedBytes - queued_bytes_) {
-+    InvalidateLocked();
-+    return;
-+  }
-+  queued_bytes_ += data.size();
-+  QueueLocked(Append{found->second.id, *settings, found->second.sequence_mode,
-+                     std::vector<uint8_t>(data.begin(), data.end())});
-+}
-+
-+void LegacyMseInput::RecordRemove(std::string_view id, double start, double end) {
-+  base::AutoLock auto_lock(lock_);
-+  const auto found = buffers_.find(id);
-+  if (found != buffers_.end()) {
-+    QueueLocked(Remove{found->second.id, start, end});
-+  }
-+}
-+
-+void LegacyMseInput::RecordDuration(double seconds) {
-+  base::AutoLock auto_lock(lock_);
-+  QueueLocked(Duration{seconds});
-+}
-+
-+void LegacyMseInput::RecordEndOfStream() {
-+  base::AutoLock auto_lock(lock_);
-+  QueueLocked(EndOfStream{});
-+}
-+
-+void LegacyMseInput::Invalidate() {
-+  base::AutoLock auto_lock(lock_);
-+  InvalidateLocked();
-+}
-+
-+void LegacyMseInput::QueueLocked(Operation op) {
-+  if (failed_) {
-+    return;
-+  }
-+  if (operations_.size() >= kMaxQueuedOperations) {
-+    InvalidateLocked();
-+    return;
-+  }
-+  const bool was_empty = operations_.empty();
-+  operations_.push_back(std::move(op));
-+  if (was_empty && ready_cb_) {
-+    ready_cb_.Run();
-+  }
-+}
-+
-+void LegacyMseInput::InvalidateLocked() {
-+  if (failed_) {
-+    return;
-+  }
-+  failed_ = true;
-+  operations_.clear();
-+  buffers_.clear();
-+  queued_bytes_ = 0;
-+  if (ready_cb_) {
-+    ready_cb_.Run();
-+  }
-+}
-+
-+}  // namespace media
-diff --git a/media/base/legacy_mse_input.h b/media/base/legacy_mse_input.h
-new file mode 100644
---- /dev/null
-+++ b/media/base/legacy_mse_input.h
-@@ -0,0 +1,119 @@
-+// Copyright 2026 The Chromium Authors
-+// Use of this source code is governed by a BSD-style license that can be
-+// found in the LICENSE file.
-+
-+#ifndef MEDIA_BASE_LEGACY_MSE_INPUT_H_
-+#define MEDIA_BASE_LEGACY_MSE_INPUT_H_
-+
-+#include <cstdint>
-+#include <map>
-+#include <optional>
-+#include <string>
-+#include <string_view>
-+#include <variant>
-+#include <vector>
-+
-+#include "base/containers/circular_deque.h"
-+#include "base/containers/span.h"
-+#include "base/functional/callback.h"
-+#include "base/memory/ref_counted.h"
-+#include "base/synchronization/lock.h"
-+#include "media/base/media_export.h"
-+
-+namespace media {
-+
-+// Keeps ordered fMP4 input until the renderer can attach an OS PlayReady CDM.
-+// The initial append can generate the encrypted event that triggers creation
-+// of the CDM. Each append is recorded once, before the Chromium parser reads
-+// or modifies its timestamps.
-+class MEDIA_EXPORT LegacyMseInput
-+    : public base::RefCountedThreadSafe<LegacyMseInput> {
-+ public:
-+  struct AppendSettings {
-+    double timestamp_offset;
-+    double window_start;
-+    double window_end;
-+  };
-+  struct AddBuffer {
-+    uint32_t id;
-+    std::string mime_type;
-+  };
-+  struct RemoveBuffer {
-+    uint32_t id;
-+  };
-+  struct AbortBuffer {
-+    uint32_t id;
-+  };
-+  struct Append {
-+    uint32_t id;
-+    AppendSettings settings;
-+    bool sequence_mode;
-+    std::vector<uint8_t> data;
-+  };
-+  struct Remove {
-+    uint32_t id;
-+    double start;
-+    double end;
-+  };
-+  struct Duration {
-+    double seconds;
-+  };
-+  struct EndOfStream {};
-+
-+  using Operation =
-+      std::variant<AddBuffer, RemoveBuffer, AbortBuffer, Append, Remove,
-+                   Duration, EndOfStream>;
-+  struct ReadResult {
-+    std::optional<Operation> operation;
-+    bool failed = false;
-+  };
-+
-+  LegacyMseInput();
-+
-+  // The reader supplies a callback on its own sequence. Input can be queued
-+  // from a different sequence. The callback only schedules a read, so that
-+  // delivery does not re-enter the demuxer.
-+  bool Attach(base::RepeatingClosure ready_cb);
-+  void Detach();
-+  ReadResult TakeNext();
-+  size_t GetMemoryUsage() const;
-+
-+  // Called by the demuxer after it accepts an operation.
-+  void RecordAdd(std::string_view id,
-+                 std::string_view content_type,
-+                 std::string_view codecs);
-+  void RecordRemoveBuffer(std::string_view id);
-+  void RecordAbort(std::string_view id);
-+  void RecordMode(std::string_view id, bool sequence_mode);
-+  void RecordAppend(std::string_view id,
-+                    const std::optional<AppendSettings>& settings,
-+                    base::span<const uint8_t> data);
-+  void RecordRemove(std::string_view id, double start, double end);
-+  void RecordDuration(double seconds);
-+  void RecordEndOfStream();
-+  void Invalidate();
-+
-+ private:
-+  friend class base::RefCountedThreadSafe<LegacyMseInput>;
-+  struct Buffer {
-+    uint32_t id;
-+    bool sequence_mode = false;
-+  };
-+
-+  ~LegacyMseInput();
-+  void QueueLocked(Operation op) EXCLUSIVE_LOCKS_REQUIRED(lock_);
-+  void InvalidateLocked() EXCLUSIVE_LOCKS_REQUIRED(lock_);
-+
-+  mutable base::Lock lock_;
-+  base::circular_deque<Operation> operations_ GUARDED_BY(lock_);
-+  std::map<std::string, Buffer, std::less<>> buffers_ GUARDED_BY(lock_);
-+  base::RepeatingClosure ready_cb_ GUARDED_BY(lock_);
-+  size_t queued_bytes_ GUARDED_BY(lock_) = 0;
-+  uint32_t next_id_ GUARDED_BY(lock_) = 1;
-+  bool failed_ GUARDED_BY(lock_) = false;
-+  bool consumed_input_ GUARDED_BY(lock_) = false;
-+};
-+
-+}  // namespace media
-+
-+#endif  // MEDIA_BASE_LEGACY_MSE_INPUT_H_
+ // TODO(jrummell): This file should be folded into key_systems.cc as that is
+ // the primary user of these functions. http://crbug.com/606579.
+ 
 diff --git a/media/base/media_resource.cc b/media/base/media_resource.cc
 --- a/media/base/media_resource.cc
 +++ b/media/base/media_resource.cc
@@ -375,6 +737,127 @@ diff --git a/media/base/media_resource.h b/media/base/media_resource.h
    // A helper function that return the first stream of the given `type` if one
    // exists or a null pointer if there is no streams of that type.
    DemuxerStream* GetFirstStream(DemuxerStream::Type type);
+diff --git a/media/base/win/mf_feature_checks.cc b/media/base/win/mf_feature_checks.cc
+--- a/media/base/win/mf_feature_checks.cc
++++ b/media/base/win/mf_feature_checks.cc
+@@ -4,12 +4,27 @@
+ 
+ #include "media/base/win/mf_feature_checks.h"
+ 
++#include "base/feature_list.h"
+ #include "base/logging.h"
+ #include "base/win/windows_version.h"
+ #include "build/build_config.h"
+ #include "media/base/media_switches.h"
+ 
+ namespace media {
++namespace {
++
++BASE_FEATURE(kLegacyPlayReadyOnWinRT, base::FEATURE_DISABLED_BY_DEFAULT);
++
++}  // namespace
++
++bool SupportLegacyPlayReadyOnWinRT() {
++#if defined(ARCH_CPU_ARMEL)
++  return base::win::GetVersion() == base::win::Version::WIN8_1 &&
++         base::FeatureList::IsEnabled(kLegacyPlayReadyOnWinRT);
++#else
++  return false;
++#endif
++}
+ 
+ bool SupportMediaFoundationPlayback() {
+   return SupportMediaFoundationClearPlayback() ||
+diff --git a/media/base/win/mf_feature_checks.h b/media/base/win/mf_feature_checks.h
+--- a/media/base/win/mf_feature_checks.h
++++ b/media/base/win/mf_feature_checks.h
+@@ -10,6 +10,7 @@
+ namespace media {
+ 
+ MEDIA_EXPORT bool SupportMediaFoundationPlayback();
++MEDIA_EXPORT bool SupportLegacyPlayReadyOnWinRT();
+ MEDIA_EXPORT bool SupportMediaFoundationClearPlayback();
+ MEDIA_EXPORT bool SupportMediaFoundationEncryptedPlayback();
+ 
+diff --git a/media/cdm/cdm_type.h b/media/cdm/cdm_type.h
+--- a/media/cdm/cdm_type.h
++++ b/media/cdm/cdm_type.h
+@@ -17,6 +17,9 @@
+ // above.
+ using CdmType = base::Token;
+ 
++inline constexpr CdmType kLegacyPlayReadyCdmType{0x2c35730e81614872,
++                                                0xb44292c2673b58b8};
++
+ }  // namespace media
+ 
+ #endif  // MEDIA_CDM_CDM_TYPE_H_
+diff --git a/media/cdm/win/media_foundation_cdm.cc b/media/cdm/win/media_foundation_cdm.cc
+--- a/media/cdm/win/media_foundation_cdm.cc
++++ b/media/cdm/win/media_foundation_cdm.cc
+@@ -801,6 +801,23 @@
+   return cdm_proxy_;
+ }
+ 
++HRESULT MediaFoundationCdm::BindLegacyMediaFoundationKeys(
++    IMFMediaEngine* engine) {
++  if (!legacy_keys_) {
++    return E_NOINTERFACE;
++  }
++  if (!engine) {
++    return E_POINTER;
++  }
++  ComPtr<IMFMediaEngineEME> eme;
++  RETURN_IF_FAILED(engine->QueryInterface(IID_PPV_ARGS(&eme)));
++  return eme->SetMediaKeys(legacy_keys_.Get());
++}
++
++bool MediaFoundationCdm::RequiresNativeMediaFoundationSource() const {
++  return legacy_keys_.Get() != nullptr;
++}
++
+ bool MediaFoundationCdm::OnSessionId(
+     int session_token,
+     std::unique_ptr<NewSessionCdmPromise> promise,
+diff --git a/media/cdm/win/media_foundation_cdm.h b/media/cdm/win/media_foundation_cdm.h
+--- a/media/cdm/win/media_foundation_cdm.h
++++ b/media/cdm/win/media_foundation_cdm.h
+@@ -125,6 +125,8 @@
+   // CdmContext implementation.
+   bool RequiresMediaFoundationRenderer() override;
+   scoped_refptr<MediaFoundationCdmProxy> GetMediaFoundationCdmProxy() override;
++  HRESULT BindLegacyMediaFoundationKeys(IMFMediaEngine* engine) override;
++  bool RequiresNativeMediaFoundationSource() const override;
+ 
+  private:
+   ~MediaFoundationCdm() override;
+diff --git a/media/cdm/win/media_foundation_cdm_factory.cc b/media/cdm/win/media_foundation_cdm_factory.cc
+--- a/media/cdm/win/media_foundation_cdm_factory.cc
++++ b/media/cdm/win/media_foundation_cdm_factory.cc
+@@ -16,10 +16,11 @@
+ #include "base/task/bind_post_task.h"
+ #include "base/task/thread_pool.h"
+ #include "base/win/windows_handle_util.h"
+-#include "base/win/windows_version.h"
+ #include "build/build_config.h"
+ #include "media/base/cdm_config.h"
++#include "media/base/key_system_names.h"
+ #include "media/base/key_systems.h"
++#include "media/base/win/mf_feature_checks.h"
+ #include "media/base/win/mf_helpers.h"
+ #include "media/cdm/cdm_paths.h"
+ #include "media/cdm/win/media_foundation_cdm.h"
+@@ -176,8 +177,8 @@
+ #if defined(ARCH_CPU_ARMEL)
+   // Match only the legacy key system on Windows 8.1 ARM32. Keep the existing
+   // persistent-state and identifier permission checks and origin isolation.
+-  if (base::win::GetVersion() == base::win::Version::WIN8_1 &&
+-      cdm_config.key_system == "com.microsoft.playready") {
++  if (SupportLegacyPlayReadyOnWinRT() &&
++      cdm_config.key_system == kLegacyPlayReadyKeySystem) {
+     const auto& root = media_foundation_cdm_data->cdm_store_path_root;
+     if (cdm_config.use_hw_secure_codecs) {
+       // The legacy API cannot attest to the hardware-secure codec request.
 diff --git a/media/filters/chunk_demuxer.cc b/media/filters/chunk_demuxer.cc
 --- a/media/filters/chunk_demuxer.cc
 +++ b/media/filters/chunk_demuxer.cc
@@ -390,15 +873,15 @@ diff --git a/media/filters/chunk_demuxer.cc b/media/filters/chunk_demuxer.cc
  #include "media/filters/stream_parser_factory.h"
  #include "third_party/perfetto/include/perfetto/tracing/track.h"
  
-+#if BUILDFLAG(IS_WIN) && defined(ARCH_CPU_ARMEL)
-+#include "base/win/windows_version.h"
++#if BUILDFLAG(IS_WIN)
++#include "media/base/win/mf_feature_checks.h"
 +#endif
 +
  namespace {
  
 +scoped_refptr<media::LegacyMseInput> CreateLegacyMseInput() {
-+#if BUILDFLAG(IS_WIN) && defined(ARCH_CPU_ARMEL)
-+  if (base::win::GetVersion() == base::win::Version::WIN8_1) {
++#if BUILDFLAG(IS_WIN)
++  if (media::SupportLegacyPlayReadyOnWinRT()) {
 +    return base::MakeRefCounted<media::LegacyMseInput>();
 +  }
 +#endif
@@ -609,6 +1092,37 @@ diff --git a/media/filters/chunk_demuxer.h b/media/filters/chunk_demuxer.h
    State state_ = WAITING_FOR_INIT;
    bool cancel_next_seek_ = false;
  
+diff --git a/media/filters/demuxer_manager.cc b/media/filters/demuxer_manager.cc
+--- a/media/filters/demuxer_manager.cc
++++ b/media/filters/demuxer_manager.cc
+@@ -380,6 +380,15 @@
+ #endif
+ }
+ 
++void DemuxerManager::SetLegacyPlaybackBounds(
++    const gfx::Rect& screen_bounds) {
++  if (demuxer_) {
++    if (auto input = demuxer_->GetLegacyMseInput()) {
++      input->SetPlaybackBounds(screen_bounds);
++    }
++  }
++}
++
+ std::unique_ptr<Demuxer> DemuxerManager::CreateChunkDemuxer() {
+   return std::make_unique<ChunkDemuxer>(
+       base::BindPostTaskToCurrentDefault(base::BindOnce(
+diff --git a/media/filters/demuxer_manager.h b/media/filters/demuxer_manager.h
+--- a/media/filters/demuxer_manager.h
++++ b/media/filters/demuxer_manager.h
+@@ -96,6 +96,8 @@
+                  std::unique_ptr<Demuxer> demuxer_override);
+   ~DemuxerManager();
+ 
++  void SetLegacyPlaybackBounds(const gfx::Rect& screen_bounds);
++
+   void OnPipelineError(PipelineStatus error);
+   void SetLoadedUrl(GURL url);
+   const GURL& LoadedUrl() const;
 diff --git a/media/mojo/clients/mojo_cdm.cc b/media/mojo/clients/mojo_cdm.cc
 --- a/media/mojo/clients/mojo_cdm.cc
 +++ b/media/mojo/clients/mojo_cdm.cc
@@ -726,10 +1240,11 @@ diff --git a/media/mojo/clients/win/media_foundation_renderer_client.cc b/media/
    SignalMediaPlayingStateChange(false);
  }
  
-@@ -66,6 +110,15 @@
-     return;
-   }
+@@ -58,7 +102,16 @@
+   DCHECK(media_task_runner_->RunsTasksInCurrentSequence());
+   DCHECK(!init_cb_);
  
+-  if (!dcomp_texture_wrapper_) {
 +  if (cdm_context_ && cdm_context_->RequiresNativeMediaFoundationSource()) {
 +    legacy_mse_input_ = media_resource->GetLegacyMseInput();
 +    if (!legacy_mse_input_) {
@@ -739,9 +1254,10 @@ diff --git a/media/mojo/clients/win/media_foundation_renderer_client.cc b/media/
 +    }
 +  }
 +
-   // Consume and bind the delayed PendingRemote and PendingReceiver now that
-   // we are on |media_task_runner_|.
-   renderer_extension_.Bind(std::move(pending_renderer_extension_),
++  if (!legacy_mse_input_ && !dcomp_texture_wrapper_) {
+     MEDIA_LOG(ERROR, media_log_) << "Failed to create DCOMPTextureWrapper";
+     REPORT_ERROR_REASON(kFailedToCreateDCompTextureWrapper);
+     std::move(init_cb).Run({PIPELINE_ERROR_INITIALIZATION_FAILED,
 @@ -169,6 +222,7 @@
  void MediaFoundationRendererClient::OnError(PipelineStatus status) {
    DVLOG_FUNC(1) << "status=" << status;
@@ -750,13 +1266,39 @@ diff --git a/media/mojo/clients/win/media_foundation_renderer_client.cc b/media/
    SignalMediaPlayingStateChange(false);
  
    // When hardware context reset happens, presenting the `dcomp_video_frame_`
-@@ -270,30 +324,82 @@
+@@ -227,10 +281,21 @@
+   DCHECK(has_video_);
+ 
+   natural_size_ = size;
+-  dcomp_texture_wrapper_->CreateVideoFrame(
+-      natural_size_,
+-      base::BindOnce(&MediaFoundationRendererClient::OnVideoFrameCreated,
+-                     weak_factory_.GetWeakPtr()));
++  if (legacy_mse_input_) {
++    // The OS owns the video frames. The compositor only receives a protected
++    // placeholder to lay out the same area without CPU access to the video.
++    auto placeholder = VideoFrame::CreateBlackFrame(size);
++    if (placeholder) {
++      placeholder->metadata().protected_video = true;
++      placeholder->metadata().hw_protected = true;
++      sink_->PaintSingleFrame(std::move(placeholder), true);
++    }
++  } else {
++    dcomp_texture_wrapper_->CreateVideoFrame(
++        natural_size_,
++        base::BindOnce(&MediaFoundationRendererClient::OnVideoFrameCreated,
++                       weak_factory_.GetWeakPtr()));
++  }
+ 
+   client_->OnVideoNaturalSizeChange(natural_size_);
+ }
+@@ -270,30 +335,91 @@
      return;
    }
  
 -  if (!has_video_) {
 -    std::move(init_cb_).Run(PIPELINE_OK);
-+  if (has_video_) {
++  if (has_video_ && !legacy_mse_input_) {
 +    // For playback with video, initialize the protected composition surface.
 +    bool success = dcomp_texture_wrapper_->Initialize(
 +        gfx::Size(1, 1),
@@ -789,7 +1331,13 @@ diff --git a/media/mojo/clients/win/media_foundation_renderer_client.cc b/media/
 +
 +void MediaFoundationRendererClient::PumpLegacyMseOperations() {
 +  DCHECK(media_task_runner_->RunsTasksInCurrentSequence());
-+  if (!legacy_mse_attached_ || legacy_mse_operation_pending_) {
++  if (!legacy_mse_attached_) {
++    return;
++  }
++  if (auto bounds = legacy_mse_input_->TakePlaybackBounds()) {
++    renderer_extension_->SetLegacyPlaybackBounds(*bounds);
++  }
++  if (legacy_mse_operation_pending_) {
      return;
    }
  
@@ -845,6 +1393,9 @@ diff --git a/media/mojo/clients/win/media_foundation_renderer_client.cc b/media/
 +void MediaFoundationRendererClient::DetachLegacyMseInput() {
 +  if (legacy_mse_attached_) {
 +    legacy_mse_attached_ = false;
++    if (renderer_extension_.is_connected()) {
++      renderer_extension_->SetLegacyPlaybackBounds({});
++    }
 +    legacy_mse_input_->Detach();
 +  }
  }
@@ -887,117 +1438,36 @@ diff --git a/media/mojo/mojom/content_decryption_module.mojom b/media/mojo/mojom
  };
  
  // Factory interface used for creating ContentDecryptionModule instances.
-diff --git a/media/mojo/services/mojo_cdm_service.cc b/media/mojo/services/mojo_cdm_service.cc
---- a/media/mojo/services/mojo_cdm_service.cc
-+++ b/media/mojo/services/mojo_cdm_service.cc
-@@ -183,6 +183,8 @@
- #if BUILDFLAG(IS_WIN)
-     mojo_cdm_context->requires_media_foundation_renderer =
-         cdm_context->RequiresMediaFoundationRenderer();
-+    mojo_cdm_context->requires_native_media_foundation_source =
-+        cdm_context->RequiresNativeMediaFoundationSource();
- #endif  // BUILDFLAG(IS_WIN)
-   }
+diff --git a/media/mojo/mojom/frame_interface_factory.mojom b/media/mojo/mojom/frame_interface_factory.mojom
+--- a/media/mojo/mojom/frame_interface_factory.mojom
++++ b/media/mojo/mojom/frame_interface_factory.mojom
+@@ -22,6 +22,13 @@
+   OnMuteStateChange(bool muted);
+ };
  
-diff --git a/third_party/blink/renderer/platform/media/web_source_buffer_impl.cc b/third_party/blink/renderer/platform/media/web_source_buffer_impl.cc
---- a/third_party/blink/renderer/platform/media/web_source_buffer_impl.cc
-+++ b/third_party/blink/renderer/platform/media/web_source_buffer_impl.cc
-@@ -139,7 +139,11 @@
- 
- bool WebSourceBufferImpl::AppendToParseBuffer(
-     base::span<const unsigned char> data) {
--  return demuxer_->AppendToParseBuffer(id_, data);
-+  return demuxer_->AppendToParseBuffer(
-+      id_, data,
-+      media::LegacyMseInput::AppendSettings{
-+          timestamp_offset_.InSecondsF(), append_window_start_.InSecondsF(),
-+          append_window_end_.InSecondsF()});
- }
- 
- media::StreamParser::ParseStatus WebSourceBufferImpl::RunSegmentParserLoop(
-diff --git a/media/base/cdm_context.cc b/media/base/cdm_context.cc
---- a/media/base/cdm_context.cc
-+++ b/media/base/cdm_context.cc
-@@ -39,6 +39,14 @@
- CdmContext::GetMediaFoundationCdmProxy() {
-   return nullptr;
- }
++// Owns a protected playback child window for one Media Foundation renderer.
++[EnableIf=is_win]
++interface LegacyMediaPlaybackWindow {
++  // Coordinates are screen DIPs. An empty rect hides the window.
++  SetBounds(gfx.mojom.Rect video_rect_in_screen);
++};
 +
-+HRESULT CdmContext::BindLegacyMediaFoundationKeys(IMFMediaEngine* engine) {
-+  return E_NOINTERFACE;
-+}
+ // A factory providing extra services for media mojo services running remotely.
+ // The implementation of this interface lives in the browser process and
+ // is bound to a RenderFrameHost (see MediaInterfaceProxy). Interfaces created
+@@ -57,6 +64,12 @@
+   [EnableIf=is_win]
+   GetContentProtectionWindow() => (uint32 hwnd);
+ 
++  // Creates a browser-owned child HWND which the OS Media Engine can use as a
++  // playback target. A zero HWND means there is no usable window for the frame.
++  [EnableIf=is_win]
++  CreateLegacyMediaPlaybackWindow(
++      pending_receiver<LegacyMediaPlaybackWindow> window) => (uint32 hwnd);
 +
-+bool CdmContext::RequiresNativeMediaFoundationSource() const {
-+  return false;
-+}
- #endif
- 
- #if BUILDFLAG(IS_ANDROID)
-diff --git a/media/base/cdm_context.h b/media/base/cdm_context.h
---- a/media/base/cdm_context.h
-+++ b/media/base/cdm_context.h
-@@ -16,6 +16,8 @@
- 
- #if BUILDFLAG(IS_WIN)
- #include "media/base/win/media_foundation_cdm_proxy.h"
-+
-+struct IMFMediaEngine;
- #endif
- 
- #if BUILDFLAG(IS_CHROMEOS)
-@@ -106,6 +108,13 @@
-   // use in a Media Foundation rendering pipeline. Returns nullptr if the CDM is
-   // in an invalid state or if MediaFoundationCdmProxy is not available.
-   virtual scoped_refptr<MediaFoundationCdmProxy> GetMediaFoundationCdmProxy();
-+
-+  // Binds the OS keys owned by a legacy PlayReady CDM to its protected engine.
-+  // Called on the CDM service sequence with a CdmContextRef held by the
-+  // renderer service. A CDM without legacy keys returns E_NOINTERFACE.
-+  virtual HRESULT BindLegacyMediaFoundationKeys(IMFMediaEngine* engine);
-+  // Can be called through the renderer's proxy to select the source.
-+  virtual bool RequiresNativeMediaFoundationSource() const;
- #endif
- 
- #if BUILDFLAG(IS_ANDROID)
-diff --git a/media/cdm/win/media_foundation_cdm.cc b/media/cdm/win/media_foundation_cdm.cc
---- a/media/cdm/win/media_foundation_cdm.cc
-+++ b/media/cdm/win/media_foundation_cdm.cc
-@@ -801,6 +801,23 @@
-   return cdm_proxy_;
- }
- 
-+HRESULT MediaFoundationCdm::BindLegacyMediaFoundationKeys(
-+    IMFMediaEngine* engine) {
-+  if (!legacy_keys_) {
-+    return E_NOINTERFACE;
-+  }
-+  if (!engine) {
-+    return E_POINTER;
-+  }
-+  ComPtr<IMFMediaEngineEME> eme;
-+  RETURN_IF_FAILED(engine->QueryInterface(IID_PPV_ARGS(&eme)));
-+  return eme->SetMediaKeys(legacy_keys_.Get());
-+}
-+
-+bool MediaFoundationCdm::RequiresNativeMediaFoundationSource() const {
-+  return legacy_keys_.Get() != nullptr;
-+}
-+
- bool MediaFoundationCdm::OnSessionId(
-     int session_token,
-     std::unique_ptr<NewSessionCdmPromise> promise,
-diff --git a/media/cdm/win/media_foundation_cdm.h b/media/cdm/win/media_foundation_cdm.h
---- a/media/cdm/win/media_foundation_cdm.h
-+++ b/media/cdm/win/media_foundation_cdm.h
-@@ -125,6 +125,8 @@
-   // CdmContext implementation.
-   bool RequiresMediaFoundationRenderer() override;
-   scoped_refptr<MediaFoundationCdmProxy> GetMediaFoundationCdmProxy() override;
-+  HRESULT BindLegacyMediaFoundationKeys(IMFMediaEngine* engine) override;
-+  bool RequiresNativeMediaFoundationSource() const override;
- 
-  private:
-   ~MediaFoundationCdm() override;
+   // Binds a generic media frame-bound interface. This is to allow //content
+   // embedders to provide additional interfaces.
+   BindEmbedderReceiver(mojo_base.mojom.GenericPendingReceiver receiver);
 diff --git a/media/mojo/mojom/renderer_extensions.mojom b/media/mojo/mojom/renderer_extensions.mojom
 --- a/media/mojo/mojom/renderer_extensions.mojom
 +++ b/media/mojo/mojom/renderer_extensions.mojom
@@ -1057,7 +1527,7 @@ diff --git a/media/mojo/mojom/renderer_extensions.mojom b/media/mojo/mojom/rende
  // Extension of the mojo::Renderer communication layer for MediaFoundation-based
  // Renderer.
  // This allows the MediaFoundationRendererClient in the render process to call
-@@ -61,6 +103,12 @@
+@@ -61,6 +103,16 @@
    // output area.). In case of failure, caller should not use the `rect` for
    // further operations.
    SetOutputRect(gfx.mojom.Rect rect) => (bool success);
@@ -1067,13 +1537,17 @@ diff --git a/media/mojo/mojom/renderer_extensions.mojom b/media/mojo/mojom/rende
 +  // the renderer with a valid legacy CDM from this frame's service. Wait for
 +  // the HRESULT response before sending the next append or remove operation.
 +  UpdateLegacyMediaSource(LegacyMseOperation operation) => (int32 hresult);
++
++  // Positions the native playback target when protected video has a visible
++  // rectangular area in the frame. Empty bounds hide the native window.
++  SetLegacyPlaybackBounds(gfx.mojom.Rect video_rect_in_screen);
  };
  
  // This interface is used by the browser to determine if there are any renderers
 diff --git a/media/mojo/services/media_foundation_renderer_wrapper.cc b/media/mojo/services/media_foundation_renderer_wrapper.cc
 --- a/media/mojo/services/media_foundation_renderer_wrapper.cc
 +++ b/media/mojo/services/media_foundation_renderer_wrapper.cc
-@@ -4,13 +4,17 @@
+@@ -4,13 +4,18 @@
  
  #include "media/mojo/services/media_foundation_renderer_wrapper.h"
  
@@ -1082,6 +1556,7 @@ diff --git a/media/mojo/services/media_foundation_renderer_wrapper.cc b/media/mo
  #include "base/functional/callback_helpers.h"
 +#include "base/strings/utf_string_conversions.h"
  #include "base/task/sequenced_task_runner.h"
++#include "base/win/windows_handle_util.h"
  #include "media/base/media_switches.h"
  #include "media/base/win/mf_helpers.h"
  #include "media/mojo/mojom/renderer_extensions.mojom.h"
@@ -1091,7 +1566,48 @@ diff --git a/media/mojo/services/media_foundation_renderer_wrapper.cc b/media/mo
  #include "mojo/public/cpp/bindings/callback_helpers.h"
  #include "mojo/public/cpp/system/platform_handle.h"
  #include "ui/gfx/gpu_memory_buffer_handle.h"
-@@ -158,6 +162,76 @@
+@@ -77,6 +82,18 @@
+         site_mute_observer_.BindNewPipeAndPassRemote());
+   }
+ 
++  if (renderer_->UsesNativeMediaSource() &&
++      media_resource->GetFirstStream(DemuxerStream::VIDEO)) {
++    frame_interfaces_->CreateLegacyMediaPlaybackWindow(
++        legacy_playback_window_.BindNewPipeAndPassReceiver(),
++        mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++            base::BindOnce(
++                &MediaFoundationRendererWrapper::OnLegacyPlaybackWindowCreated,
++                weak_factory_.GetWeakPtr(), media_resource, client,
++                std::move(init_cb)),
++            0u));
++    return;
++  }
+   if (base::FeatureList::IsEnabled(kMediaFoundationMultiGpuAdapterSelection)) {
+     // Asynchronously fetch the frame's screen rect from the browser process
+     // for GPU adapter selection on multi-GPU systems.
+@@ -99,6 +116,21 @@
+   renderer_->Initialize(media_resource, client, std::move(init_cb));
+ }
+ 
++void MediaFoundationRendererWrapper::OnLegacyPlaybackWindowCreated(
++    MediaResource* media_resource,
++    RendererClient* client,
++    PipelineStatusCallback init_cb,
++    uint32_t window) {
++  if (!window) {
++    std::move(init_cb).Run({PIPELINE_ERROR_INITIALIZATION_FAILED,
++                            "Legacy protected video window unavailable"});
++    return;
++  }
++  renderer_->SetLegacyPlaybackWindow(
++      static_cast<HWND>(base::win::Uint32ToHandle(window)));
++  InitializeRenderer(media_resource, client, std::move(init_cb), gfx::Rect());
++}
++
+ void MediaFoundationRendererWrapper::SetCdm(CdmContext* cdm_context,
+                                             CdmAttachedCB cdm_attached_cb) {
+   renderer_->SetCdm(cdm_context, std::move(cdm_attached_cb));
+@@ -158,6 +190,83 @@
    renderer_->SetOutputRect(output_rect, std::move(callback));
  }
  
@@ -1165,22 +1681,176 @@ diff --git a/media/mojo/services/media_foundation_renderer_wrapper.cc b/media/mo
 +  std::move(responses.second).Run(hr);
 +}
 +
++void MediaFoundationRendererWrapper::SetLegacyPlaybackBounds(
++    const gfx::Rect& video_rect_in_screen) {
++  if (legacy_playback_window_.is_bound()) {
++    legacy_playback_window_->SetBounds(video_rect_in_screen);
++  }
++}
++
  void MediaFoundationRendererWrapper::OnMuteStateChange(bool muted) {
    DVLOG_FUNC(2) << ": muted=" << muted;
  
 diff --git a/media/mojo/services/media_foundation_renderer_wrapper.h b/media/mojo/services/media_foundation_renderer_wrapper.h
 --- a/media/mojo/services/media_foundation_renderer_wrapper.h
 +++ b/media/mojo/services/media_foundation_renderer_wrapper.h
-@@ -64,6 +64,10 @@
+@@ -64,6 +64,12 @@
    void SetOutputRect(const gfx::Rect& output_rect,
                       SetOutputRectCallback callback) override;
  
 +  void UpdateLegacyMediaSource(
 +      mojom::LegacyMseOperationPtr operation,
 +      UpdateLegacyMediaSourceCallback callback) override;
++  void SetLegacyPlaybackBounds(
++      const gfx::Rect& video_rect_in_screen) override;
 +
    // mojom::MuteStateObserver implementation.
    void OnMuteStateChange(bool muted) override;
+ 
+@@ -72,6 +78,10 @@
+                           RendererClient* client,
+                           PipelineStatusCallback init_cb,
+                           const gfx::Rect& target_window_rect);
++  void OnLegacyPlaybackWindowCreated(MediaResource* media_resource,
++                                     RendererClient* client,
++                                     PipelineStatusCallback init_cb,
++                                     uint32_t window);
+   void OnGpuLuidChange(const CHROME_LUID& adapter_luid);
+   void OnReceiveDCOMPSurface(GetDCOMPSurfaceCallback callback,
+                              base::win::ScopedHandle handle,
+@@ -93,6 +103,7 @@
+ 
+   bool has_get_dcomp_surface_called_ = false;
+   mojo::Remote<mojom::DCOMPSurfaceRegistry> dcomp_surface_registry_;
++  mojo::Remote<mojom::LegacyMediaPlaybackWindow> legacy_playback_window_;
+   base::UnguessableToken dcomp_surface_token_;
+ 
+   base::WeakPtrFactory<MediaFoundationRendererWrapper> weak_factory_{this};
+diff --git a/media/mojo/services/media_foundation_service.cc b/media/mojo/services/media_foundation_service.cc
+--- a/media/mojo/services/media_foundation_service.cc
++++ b/media/mojo/services/media_foundation_service.cc
+@@ -18,6 +18,7 @@
+ #include "base/stl_util.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_util.h"
++#include "base/win/scoped_bstr.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/task/task_traits.h"
+ #include "base/task/thread_pool.h"
+@@ -29,10 +30,13 @@
+ #include "media/base/content_decryption_module.h"
+ #include "media/base/encryption_scheme.h"
+ #include "media/base/key_system_capability.h"
++#include "media/base/key_system_names.h"
+ #include "media/base/key_systems.h"
+ #include "media/base/media_switches.h"
+ #include "media/base/video_codecs.h"
+ #include "media/base/win/media_foundation_package_runtime_locator.h"
++#include "media/base/win/mf_feature_checks.h"
++#include "media/base/win/mf_initializer.h"
+ #include "media/cdm/win/media_foundation_cdm_module.h"
+ #include "media/cdm/win/media_foundation_cdm_util.h"
+ #include "media/media_buildflags.h"
+@@ -560,6 +564,51 @@
+   DVLOG(1) << __func__;
+ }
+ 
++namespace {
++
++CdmCapabilityOrStatus ProbeLegacyPlayReady() {
++  if (!SupportLegacyPlayReadyOnWinRT() || !InitializeMediaFoundation()) {
++    return base::unexpected(
++        CdmCapabilityQueryStatus::kMediaFoundationCdmNotSupported);
++  }
++
++  ComPtr<IMFMediaEngineClassFactoryEx> factory;
++  const HRESULT hr = CoCreateInstance(CLSID_MFMediaEngineClassFactory, nullptr,
++                                     CLSCTX_INPROC_SERVER,
++                                     IID_PPV_ARGS(&factory));
++  if (FAILED(hr)) {
++    return base::unexpected(
++        CdmCapabilityQueryStatus::kMediaFoundationGetCdmFactoryFailed);
++  }
++  const base::win::ScopedBstr key_system(L"com.microsoft.playready");
++  const base::win::ScopedBstr avc(L"video/mp4; codecs=\"avc1.64001e\"");
++  const base::win::ScopedBstr aac(L"audio/mp4; codecs=\"mp4a.40.2\"");
++  if (!key_system.Get() || !avc.Get() || !aac.Get()) {
++    return base::unexpected(CdmCapabilityQueryStatus::kUnknown);
++  }
++
++  BOOL avc_supported = FALSE;
++  if (FAILED(factory->IsTypeSupported(avc.Get(), key_system.Get(),
++                                      &avc_supported)) ||
++      !avc_supported) {
++    return base::unexpected(CdmCapabilityQueryStatus::kNoSupportedVideoCodec);
++  }
++  BOOL aac_supported = FALSE;
++  base::flat_set<AudioCodec> audio_codecs;
++  if (SUCCEEDED(factory->IsTypeSupported(aac.Get(), key_system.Get(),
++                                         &aac_supported)) &&
++      aac_supported) {
++    audio_codecs.insert(AudioCodec::kAAC);
++  }
++
++  return CdmCapability(std::move(audio_codecs),
++                       {{VideoCodec::kH264, VideoCodecInfo()}},
++                       {EncryptionScheme::kCenc}, {CdmSessionType::kTemporary},
++                       base::Version());
++}
++
++}  // namespace
++
+ void MediaFoundationService::IsKeySystemSupported(
+     const std::string& key_system,
+     IsKeySystemSupportedCallback callback) {
+@@ -568,6 +617,21 @@
+   SCOPED_UMA_HISTOGRAM_TIMER(
+       "Media.EME.MediaFoundationService.IsKeySystemSupported");
+ 
++  if (key_system == kLegacyPlayReadyKeySystem) {
++    CdmCapabilityOrStatus capability =
++        is_os_cdm_
++            ? ProbeLegacyPlayReady()
++            : CdmCapabilityOrStatus(base::unexpected(
++                  CdmCapabilityQueryStatus::kUnsupportedKeySystem));
++    const bool supported = capability.has_value();
++    std::move(callback).Run(
++        supported, KeySystemCapability(
++                       std::move(capability),
++                       base::unexpected(CdmCapabilityQueryStatus::
++                                            kHardwareSecureCodecNotSupported)));
++    return;
++  }
++
+   ComPtr<IMFContentDecryptionModuleFactory> cdm_factory;
+   HRESULT hresult = MediaFoundationCdmModule::GetInstance()->GetCdmFactory(
+       key_system, cdm_factory);
+diff --git a/media/mojo/services/mojo_cdm_helper_unittest.cc b/media/mojo/services/mojo_cdm_helper_unittest.cc
+--- a/media/mojo/services/mojo_cdm_helper_unittest.cc
++++ b/media/mojo/services/mojo_cdm_helper_unittest.cc
+@@ -86,6 +86,11 @@
+       GetContentProtectionWindowCallback callback) override {
+     std::move(callback).Run(0u);
+   }
++  void CreateLegacyMediaPlaybackWindow(
++      mojo::PendingReceiver<mojom::LegacyMediaPlaybackWindow> window,
++      CreateLegacyMediaPlaybackWindowCallback callback) override {
++    std::move(callback).Run(0u);
++  }
+ #endif  // BUILDFLAG(IS_WIN)
+   void GetCdmOrigin(GetCdmOriginCallback callback) override {}
+   void BindEmbedderReceiver(mojo::GenericPendingReceiver) override {}
+diff --git a/media/mojo/services/mojo_cdm_service.cc b/media/mojo/services/mojo_cdm_service.cc
+--- a/media/mojo/services/mojo_cdm_service.cc
++++ b/media/mojo/services/mojo_cdm_service.cc
+@@ -183,6 +183,8 @@
+ #if BUILDFLAG(IS_WIN)
+     mojo_cdm_context->requires_media_foundation_renderer =
+         cdm_context->RequiresMediaFoundationRenderer();
++    mojo_cdm_context->requires_native_media_foundation_source =
++        cdm_context->RequiresNativeMediaFoundationSource();
+ #endif  // BUILDFLAG(IS_WIN)
+   }
  
 diff --git a/media/renderers/BUILD.gn b/media/renderers/BUILD.gn
 --- a/media/renderers/BUILD.gn
@@ -1194,6 +1864,756 @@ diff --git a/media/renderers/BUILD.gn b/media/renderers/BUILD.gn
        "win/media_foundation_protection_manager.cc",
        "win/media_foundation_protection_manager.h",
        "win/media_foundation_renderer.cc",
+diff --git a/media/renderers/win/media_foundation_renderer.cc b/media/renderers/win/media_foundation_renderer.cc
+--- a/media/renderers/win/media_foundation_renderer.cc
++++ b/media/renderers/win/media_foundation_renderer.cc
+@@ -41,6 +41,7 @@
+ #include "media/base/win/hresults.h"
+ #include "media/base/win/mf_helpers.h"
+ #include "media/base/win/mf_initializer.h"
++#include "media/renderers/win/media_foundation_native_mse.h"
+ 
+ namespace media {
+ 
+@@ -626,6 +627,7 @@
+     mf_media_engine_->Shutdown();
+   }
+ 
++  native_mse_.reset();
+   if (mf_source_) {
+     mf_source_->DetachResource();
+   }
+@@ -646,9 +648,9 @@
+ 
+   renderer_client_ = client;
+ 
+-  // MediaFoundationRenderer now only support DirectComposition mode.
+   MEDIA_LOG(INFO, media_log_)
+-      << "Starting MediaFoundationRenderer: DirectComposition";
++      << "Starting MediaFoundationRenderer in "
++      << (UsesNativeMediaSource() ? "OS windowed mode" : "DirectComposition mode");
+ 
+   HRESULT hr = CreateMediaEngine(media_resource);
+   if (FAILED(hr)) {
+@@ -661,9 +663,48 @@
+   }
+ 
+   SetVolume(volume_);
++  if (native_mse_) {
++    native_mse_init_cb_ = std::move(init_cb);
++    native_mse_open_timer_.Start(
++        FROM_HERE, base::Seconds(15), this,
++        &MediaFoundationRenderer::OnNativeMseOpenTimeout);
++    return;
++  }
+   std::move(init_cb).Run(PIPELINE_OK);
+ }
+ 
++bool MediaFoundationRenderer::UsesNativeMediaSource() const {
++  return cdm_context_ && cdm_context_->RequiresNativeMediaFoundationSource();
++}
++
++void MediaFoundationRenderer::SetLegacyPlaybackWindow(HWND window) {
++  DCHECK(task_runner_->RunsTasksInCurrentSequence());
++  CHECK(!mf_media_engine_);
++  legacy_playback_window_ = window;
++}
++
++MediaFoundationNativeMse* MediaFoundationRenderer::GetNativeMse() {
++  DCHECK(task_runner_->RunsTasksInCurrentSequence());
++  if (!native_mse_ || native_mse_init_cb_ || had_error_ ||
++      native_mse_->has_timed_out()) {
++    return nullptr;
++  }
++  return native_mse_.get();
++}
++
++void MediaFoundationRenderer::OnNativeMseOpen() {
++  native_mse_open_timer_.Stop();
++  if (native_mse_init_cb_) {
++    std::move(native_mse_init_cb_).Run(PIPELINE_OK);
++  }
++}
++
++void MediaFoundationRenderer::OnNativeMseOpenTimeout() {
++  OnError(PIPELINE_ERROR_INITIALIZATION_FAILED,
++          ErrorReason::kFailedToSetSourceOnMediaEngine,
++          HRESULT_FROM_WIN32(ERROR_TIMEOUT), std::move(native_mse_init_cb_));
++}
++
+ HRESULT MediaFoundationRenderer::CreateMediaEngine(
+     MediaResource* media_resource) {
+   DVLOG_FUNC(1);
+@@ -673,7 +714,8 @@
+ 
+   // Set `cdm_proxy_` early on so errors can be reported via the CDM for better
+   // error aggregation. See `CdmDocumentServiceImpl::OnCdmEvent()`.
+-  if (cdm_context_) {
++  const bool use_native_mse = UsesNativeMediaSource();
++  if (cdm_context_ && !use_native_mse) {
+     cdm_proxy_ = cdm_context_->GetMediaFoundationCdmProxy();
+     if (!cdm_proxy_) {
+       DLOG(ERROR) << __func__ << ": CDM does not support MF CDM interface";
+@@ -688,8 +730,14 @@
+   for (media::DemuxerStream* stream : media_resource->GetAllStreams()) {
+     if (stream->type() == media::DemuxerStream::VIDEO) {
+       video_decoder_config = stream->video_decoder_config();
+-      RETURN_IF_FAILED(InitializeVirtualVideoWindow());
+-      RETURN_IF_FAILED(InitializeDXGIDeviceManager());
++      if (use_native_mse) {
++        if (!legacy_playback_window_ || !::IsWindow(legacy_playback_window_)) {
++          return E_HANDLE;
++        }
++      } else {
++        RETURN_IF_FAILED(InitializeVirtualVideoWindow());
++        RETURN_IF_FAILED(InitializeDXGIDeviceManager());
++      }
+       break;
+     } else if (stream->type() == media::DemuxerStream::AUDIO) {
+       audio_decoder_config = stream->audio_decoder_config();
+@@ -731,7 +779,13 @@
+                                      MF_MEDIA_ENGINE_ENABLE_PROTECTED_CONTENT));
+   RETURN_IF_FAILED(creation_attributes->SetUINT32(
+       MF_MEDIA_ENGINE_AUDIO_CATEGORY, AudioCategory_Media));
+-  if (virtual_video_window_) {
++  if (legacy_playback_window_) {
++    const auto window = reinterpret_cast<uint64_t>(legacy_playback_window_);
++    RETURN_IF_FAILED(
++        creation_attributes->SetUINT64(MF_MEDIA_ENGINE_PLAYBACK_HWND, window));
++    RETURN_IF_FAILED(
++        creation_attributes->SetUINT64(MF_MEDIA_ENGINE_OPM_HWND, window));
++  } else if (virtual_video_window_) {
+     RETURN_IF_FAILED(creation_attributes->SetUINT64(
+         MF_MEDIA_ENGINE_OPM_HWND,
+         reinterpret_cast<uint64_t>(virtual_video_window_)));
+@@ -768,6 +822,16 @@
+   // the topology is loading.
+   RETURN_IF_FAILED(mf_media_engine_->SetDefaultPlaybackRate(0.0));
+ 
++  if (use_native_mse) {
++    auto native_mse = std::make_unique<MediaFoundationNativeMse>();
++    RETURN_IF_FAILED(native_mse->Initialize(
++        class_factory.Get(), mf_media_engine_.Get(),
++        mf_media_engine_extension_.Get(), *cdm_context_,
++        base::BindOnce(&MediaFoundationRenderer::OnNativeMseOpen, weak_this)));
++    native_mse_ = std::move(native_mse);
++    return S_OK;
++  }
++
+   RETURN_IF_FAILED(MakeAndInitialize<MediaFoundationSourceWrapper>(
+       &mf_source_, media_resource, media_log_.get(), task_runner_));
+ 
+@@ -1019,6 +1083,12 @@
+     return;
+   }
+ 
++  if (mf_media_engine_ && cdm_context->RequiresNativeMediaFoundationSource()) {
++    // Legacy PlayReady requires the OS source and must be selected before the
++    // Media Engine is initialized.
++    std::move(cdm_attached_cb).Run(false);
++    return;
++  }
+   cdm_context_ = cdm_context;
+ 
+   if (waiting_for_mf_cdm_) {
+@@ -1079,7 +1149,9 @@
+   DVLOG_IF(1, FAILED(hr)) << "Failed to pause playback on flush: "
+                           << PrintHr(hr);
+ 
+-  mf_source_->FlushStreams();
++  if (mf_source_) {
++    mf_source_->FlushStreams();
++  }
+   std::move(flush_cb).Run();
+ }
+ 
+@@ -1538,7 +1610,9 @@
+                    dxgi_device_manager_.Get(), virtual_video_window_);
+ 
+   StopSendingStatistics(StopSendingStatisticsReason::kPlaybackError);
+-  OnError(status, ErrorReason::kOnPlaybackError, hr);
++  native_mse_open_timer_.Stop();
++  OnError(status, ErrorReason::kOnPlaybackError, hr,
++          std::move(native_mse_init_cb_));
+ }
+ 
+ void MediaFoundationRenderer::OnPlaybackEnded() {
+diff --git a/media/renderers/win/media_foundation_renderer.h b/media/renderers/win/media_foundation_renderer.h
+--- a/media/renderers/win/media_foundation_renderer.h
++++ b/media/renderers/win/media_foundation_renderer.h
+@@ -37,6 +37,7 @@
+ 
+ namespace media {
+ 
++class MediaFoundationNativeMse;
+ class MediaLog;
+ 
+ // MediaFoundationRenderer bridges the Renderer and Windows MFMediaEngine
+@@ -123,6 +124,9 @@
+   void SetGpuProcessAdapterLuid(LUID gpu_process_adapter_luid);
+   void SetTargetWindowRect(const gfx::Rect& target_window_rect);
+ 
++  bool UsesNativeMediaSource() const;
++  void SetLegacyPlaybackWindow(HWND window);
++  MediaFoundationNativeMse* GetNativeMse();
+   MediaEngineNotifyImpl* GetMediaEngineNotifyForTesting() const;
+ 
+  private:
+@@ -135,6 +139,8 @@
+   };
+ 
+   HRESULT CreateMediaEngine(MediaResource* media_resource);
++  void OnNativeMseOpen();
++  void OnNativeMseOpenTimeout();
+   HRESULT InitializeDXGIDeviceManager();
+   HRESULT InitializeVirtualVideoWindow();
+ 
+@@ -212,6 +218,9 @@
+   Microsoft::WRL::ComPtr<MediaEngineNotifyImpl> mf_media_engine_notify_;
+   Microsoft::WRL::ComPtr<MediaEngineExtension> mf_media_engine_extension_;
+   Microsoft::WRL::ComPtr<MediaFoundationSourceWrapper> mf_source_;
++  std::unique_ptr<MediaFoundationNativeMse> native_mse_;
++  PipelineStatusCallback native_mse_init_cb_;
++  base::OneShotTimer native_mse_open_timer_;
+ 
+   // This enables MFMediaEngine to use hardware acceleration for video decoding
+   // and video processing.
+@@ -246,6 +255,9 @@
+   // A fake window handle passed to MF-based rendering pipeline for OPM.
+   HWND virtual_video_window_ = nullptr;
+ 
++  // The legacy OS window is owned by the frame's browser-side factory.
++  HWND legacy_playback_window_ = nullptr;
++
+   bool waiting_for_mf_cdm_ = false;
+   raw_ptr<CdmContext> cdm_context_ = nullptr;
+   scoped_refptr<MediaFoundationCdmProxy> cdm_proxy_;
+diff --git a/third_party/blink/public/platform/web_media_player.h b/third_party/blink/public/platform/web_media_player.h
+--- a/third_party/blink/public/platform/web_media_player.h
++++ b/third_party/blink/public/platform/web_media_player.h
+@@ -215,6 +215,7 @@
+   // |seconds| may also be NaN, indicating no preference. NaN will also be the
+   // value if the hint is cleared.
+   virtual void SetLatencyHint(double seconds) = 0;
++  virtual void SetLegacyPlaybackBounds(const gfx::Rect& screen_bounds) {}
+ 
+   // Sets a flag indicating that the WebMediaPlayer should apply pitch
+   // adjustments when using a playback rate other than 1.0.
+diff --git a/third_party/blink/renderer/core/html/media/html_video_element.cc b/third_party/blink/renderer/core/html/media/html_video_element.cc
+--- a/third_party/blink/renderer/core/html/media/html_video_element.cc
++++ b/third_party/blink/renderer/core/html/media/html_video_element.cc
+@@ -470,6 +470,14 @@
+ }
+ 
+ void HTMLVideoElement::OnCdmAttached(const media::CdmConfig& cdm_config) {
++  if (cdm_config.key_system == media::kLegacyPlayReadyKeySystem) {
++    if (!visibility_tracker_) {
++      visibility_tracker_ = MakeGarbageCollected<MediaVideoVisibilityTracker>(
++          *this, kVisibilityThreshold,
++          MediaVideoVisibilityTracker::ReportContinuousVisibilityCb());
++    }
++    visibility_tracker_->TrackNativePlaybackWindow();
++  }
+   if (!base::FeatureList::IsEnabled(media::kEncryptedMediaOcclusionTracking)) {
+     return;
+   }
+diff --git a/third_party/blink/renderer/core/html/media/media_video_visibility_tracker.cc b/third_party/blink/renderer/core/html/media/media_video_visibility_tracker.cc
+--- a/third_party/blink/renderer/core/html/media/media_video_visibility_tracker.cc
++++ b/third_party/blink/renderer/core/html/media/media_video_visibility_tracker.cc
+@@ -22,6 +22,8 @@
+ #include "third_party/blink/renderer/platform/graphics/paint/display_item_list.h"
+ #include "third_party/blink/renderer/platform/graphics/paint/paint_artifact.h"
+ #include "third_party/blink/renderer/platform/wtf/text/wtf_string.h"
++#include "third_party/blink/public/platform/web_media_player.h"
++#include "ui/gfx/geometry/quad_f.h"
+ #include "ui/gfx/geometry/rect_conversions.h"
+ #include "ui/gfx/geometry/skia_conversions.h"
+ 
+@@ -373,6 +375,9 @@
+     return;
+   }
+ 
++  if (track_native_playback_window_ && VideoElement().GetWebMediaPlayer()) {
++    VideoElement().GetWebMediaPlayer()->SetLegacyPlaybackBounds({});
++  }
+   if (auto* view = tracker_attached_to_document_->View()) {
+     view->UnregisterFromLifecycleNotifications(this);
+   }
+@@ -385,7 +390,12 @@
+ 
+ bool MediaVideoVisibilityTracker::HasActiveVisibilityRequests() const {
+   return report_continuous_visibility_cb_ || on_demand_visibility_cb_ ||
+-         on_demand_visibility_ratio_cb_;
++         on_demand_visibility_ratio_cb_ || track_native_playback_window_;
++}
++
++void MediaVideoVisibilityTracker::TrackNativePlaybackWindow() {
++  track_native_playback_window_ = true;
++  UpdateVisibilityTrackerState();
+ }
+ 
+ void MediaVideoVisibilityTracker::UpdateVisibilityTrackerState() {
+@@ -407,8 +417,9 @@
+       Fullscreen::FullscreenElementFrom(video_element.GetDocument());
+ 
+   if (video_element.GetWebMediaPlayer() &&
+-      video_element.GetExecutionContext() && !video_element.paused() &&
+-      !fullscreen_element) {
++      video_element.GetExecutionContext() &&
++      (track_native_playback_window_ ||
++       (!video_element.paused() && !fullscreen_element))) {
+     Attach();
+   } else {
+     Detach();
+@@ -840,8 +851,39 @@
+   }
+ }
+ 
++void MediaVideoVisibilityTracker::UpdateNativePlaybackBounds(
++    const LocalFrameView& frame_view) {
++  auto* player = VideoElement().GetWebMediaPlayer();
++  if (!player) {
++    return;
++  }
++
++  gfx::Rect screen_bounds;
++  auto* video = DynamicTo<LayoutVideo>(VideoElement().GetLayoutObject());
++  if (video && HasValidFrameAndLayout() && IsPaintClean() &&
++      ComputeVisibilityRatio() == 1.0) {
++    const PhysicalRect content_rect = video->ReplacedContentRect();
++    const gfx::RectF local_bounds(ToEnclosingRect(content_rect));
++    const gfx::QuadF absolute_quad =
++        video->LocalToAbsoluteQuad(gfx::QuadF(local_bounds));
++    // This native child window only represents axis-aligned video. Hide it
++    // when rotated, mirrored or occluded because it sits above Blink's layers.
++    if (absolute_quad.p1().y() == absolute_quad.p2().y() &&
++        absolute_quad.p1().x() == absolute_quad.p4().x() &&
++        absolute_quad.p2().x() > absolute_quad.p1().x() &&
++        absolute_quad.p4().y() > absolute_quad.p1().y()) {
++      screen_bounds = frame_view.FrameToScreen(
++          gfx::ToEnclosingRect(absolute_quad.BoundingBox()));
++    }
++  }
++  player->SetLegacyPlaybackBounds(screen_bounds);
++}
++
+ void MediaVideoVisibilityTracker::DidFinishLifecycleUpdate(
+     const LocalFrameView& local_frame_view) {
++  if (track_native_playback_window_) {
++    UpdateNativePlaybackBounds(local_frame_view);
++  }
+   const auto now = base::TimeTicks::Now();
+   if ((now - last_hit_test_timestamp_ < hit_test_interval_) &&
+       !on_demand_visibility_cb_ && !on_demand_visibility_ratio_cb_) {
+diff --git a/third_party/blink/renderer/core/html/media/media_video_visibility_tracker.h b/third_party/blink/renderer/core/html/media/media_video_visibility_tracker.h
+--- a/third_party/blink/renderer/core/html/media/media_video_visibility_tracker.h
++++ b/third_party/blink/renderer/core/html/media/media_video_visibility_tracker.h
+@@ -97,6 +97,7 @@
+   // needed. It is safe to call this method regardless of whether the tracker is
+   // already attached/detached.
+   void UpdateVisibilityTrackerState();
++  void TrackNativePlaybackWindow();
+ 
+   // Called by the |HTMLVideoElement| |DidMoveToNewDocument| method to detach
+   // the visibility tracker.
+@@ -183,6 +184,7 @@
+ 
+   // LocalFrameView::LifecycleNotificationObserver
+   void DidFinishLifecycleUpdate(const LocalFrameView&) override;
++  void UpdateNativePlaybackBounds(const LocalFrameView& frame_view);
+ 
+   // Returns true if the tracker has a valid frame and layout object to compute
+   // visibility.
+@@ -229,6 +231,7 @@
+   // Keeps track of the |Document| to which the tracker has registered for
+   // lifecycle notifications.
+   TrackerAttachedToDocument tracker_attached_to_document_;
++  bool track_native_playback_window_ = false;
+ };
+ 
+ }  // namespace blink
+diff --git a/third_party/blink/renderer/platform/media/web_media_player_impl.cc b/third_party/blink/renderer/platform/media/web_media_player_impl.cc
+--- a/third_party/blink/renderer/platform/media/web_media_player_impl.cc
++++ b/third_party/blink/renderer/platform/media/web_media_player_impl.cc
+@@ -1268,6 +1268,12 @@
+   UpdatePlayState();
+ }
+ 
++void WebMediaPlayerImpl::SetLegacyPlaybackBounds(
++    const gfx::Rect& screen_bounds) {
++  DCHECK(main_task_runner_->BelongsToCurrentThread());
++  demuxer_manager_->SetLegacyPlaybackBounds(screen_bounds);
++}
++
+ void WebMediaPlayerImpl::SetLatencyHint(double seconds) {
+   DVLOG(1) << __func__ << "(" << seconds << ")";
+   DCHECK(main_task_runner_->BelongsToCurrentThread());
+diff --git a/third_party/blink/renderer/platform/media/web_media_player_impl.h b/third_party/blink/renderer/platform/media/web_media_player_impl.h
+--- a/third_party/blink/renderer/platform/media/web_media_player_impl.h
++++ b/third_party/blink/renderer/platform/media/web_media_player_impl.h
+@@ -186,6 +186,7 @@
+   void SetRate(double rate) override;
+   void SetVolume(double volume) override;
+   void SetLatencyHint(double seconds) override;
++  void SetLegacyPlaybackBounds(const gfx::Rect& screen_bounds) override;
+   void SetPreservesPitch(bool preserves_pitch) override;
+   void SetWasPlayedWithUserActivationAndHighMediaEngagement(
+       bool was_played_with_user_activation_and_high_media_engagement) override;
+diff --git a/third_party/blink/renderer/platform/media/web_source_buffer_impl.cc b/third_party/blink/renderer/platform/media/web_source_buffer_impl.cc
+--- a/third_party/blink/renderer/platform/media/web_source_buffer_impl.cc
++++ b/third_party/blink/renderer/platform/media/web_source_buffer_impl.cc
+@@ -139,7 +139,11 @@
+ 
+ bool WebSourceBufferImpl::AppendToParseBuffer(
+     base::span<const unsigned char> data) {
+-  return demuxer_->AppendToParseBuffer(id_, data);
++  return demuxer_->AppendToParseBuffer(
++      id_, data,
++      media::LegacyMseInput::AppendSettings{
++          timestamp_offset_.InSecondsF(), append_window_start_.InSecondsF(),
++          append_window_end_.InSecondsF()});
+ }
+ 
+ media::StreamParser::ParseStatus WebSourceBufferImpl::RunSegmentParserLoop(
+diff --git a/media/base/legacy_mse_input.cc b/media/base/legacy_mse_input.cc
+new file mode 100644
+--- /dev/null
++++ b/media/base/legacy_mse_input.cc
+@@ -0,0 +1,205 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "media/base/legacy_mse_input.h"
++
++#include <utility>
++
++#include "base/strings/strcat.h"
++#include "base/task/bind_post_task.h"
++
++namespace media {
++namespace {
++
++constexpr size_t kMaxAppendSize = 16 * 1024 * 1024;
++constexpr size_t kMaxQueuedBytes = 32 * 1024 * 1024;
++constexpr size_t kMaxQueuedOperations = 512;
++constexpr size_t kMaxSourceBuffers = 8;
++
++}  // namespace
++
++LegacyMseInput::LegacyMseInput() = default;
++LegacyMseInput::~LegacyMseInput() = default;
++
++bool LegacyMseInput::Attach(base::RepeatingClosure ready_cb) {
++  base::AutoLock auto_lock(lock_);
++  if (!ready_cb || ready_cb_ || failed_ || consumed_input_) {
++    return false;
++  }
++  ready_cb_ = base::BindPostTaskToCurrentDefault(std::move(ready_cb));
++  if (!operations_.empty() || playback_bounds_changed_) {
++    ready_cb_.Run();
++  }
++  return true;
++}
++
++void LegacyMseInput::Detach() {
++  base::AutoLock auto_lock(lock_);
++  ready_cb_.Reset();
++  if (consumed_input_) {
++    InvalidateLocked();
++  }
++}
++
++LegacyMseInput::ReadResult LegacyMseInput::TakeNext() {
++  base::AutoLock auto_lock(lock_);
++  if (failed_) {
++    return {.operation = std::nullopt, .failed = true};
++  }
++  if (!ready_cb_ || operations_.empty()) {
++    return {};
++  }
++  auto op = std::move(operations_.front());
++  operations_.pop_front();
++  if (const auto* append = std::get_if<Append>(&op)) {
++    queued_bytes_ -= append->data.size();
++  }
++  consumed_input_ = true;
++  return {.operation = std::move(op)};
++}
++
++void LegacyMseInput::SetPlaybackBounds(const gfx::Rect& screen_bounds) {
++  base::AutoLock auto_lock(lock_);
++  if (screen_bounds == playback_bounds_) {
++    return;
++  }
++  playback_bounds_ = screen_bounds;
++  playback_bounds_changed_ = true;
++  if (ready_cb_) {
++    ready_cb_.Run();
++  }
++}
++
++std::optional<gfx::Rect> LegacyMseInput::TakePlaybackBounds() {
++  base::AutoLock auto_lock(lock_);
++  if (std::exchange(playback_bounds_changed_, false)) {
++    return playback_bounds_;
++  }
++  return std::nullopt;
++}
++
++size_t LegacyMseInput::GetMemoryUsage() const {
++  base::AutoLock auto_lock(lock_);
++  return queued_bytes_;
++}
++
++void LegacyMseInput::RecordAdd(std::string_view id,
++                                std::string_view content_type,
++                                std::string_view codecs) {
++  base::AutoLock auto_lock(lock_);
++  if (failed_) {
++    return;
++  }
++  if (buffers_.size() >= kMaxSourceBuffers ||
++      (content_type != "audio/mp4" && content_type != "video/mp4") ||
++      codecs.size() > 450 || next_id_ == 0) {
++    InvalidateLocked();
++    return;
++  }
++
++  const uint32_t buffer_id = next_id_++;
++  buffers_.emplace(std::string(id), Buffer{buffer_id});
++  std::string mime = codecs.empty()
++                         ? std::string(content_type)
++                         : base::StrCat({content_type, "; codecs=\"", codecs,
++                                         "\""});
++  QueueLocked(AddBuffer{buffer_id, std::move(mime)});
++}
++
++void LegacyMseInput::RecordRemoveBuffer(std::string_view id) {
++  base::AutoLock auto_lock(lock_);
++  auto found = buffers_.find(id);
++  if (found != buffers_.end()) {
++    const uint32_t buffer_id = found->second.id;
++    buffers_.erase(found);
++    QueueLocked(RemoveBuffer{buffer_id});
++  }
++}
++
++void LegacyMseInput::RecordAbort(std::string_view id) {
++  base::AutoLock auto_lock(lock_);
++  const auto found = buffers_.find(id);
++  if (found != buffers_.end()) {
++    QueueLocked(AbortBuffer{found->second.id});
++  }
++}
++
++void LegacyMseInput::RecordMode(std::string_view id, bool sequence_mode) {
++  base::AutoLock auto_lock(lock_);
++  const auto found = buffers_.find(id);
++  if (found != buffers_.end()) {
++    found->second.sequence_mode = sequence_mode;
++  }
++}
++
++void LegacyMseInput::RecordAppend(std::string_view id,
++                                  const std::optional<AppendSettings>& settings,
++                                  base::span<const uint8_t> data) {
++  base::AutoLock auto_lock(lock_);
++  if (failed_) {
++    return;
++  }
++  const auto found = buffers_.find(id);
++  if (!settings || found == buffers_.end() || data.size() > kMaxAppendSize ||
++      data.size() > kMaxQueuedBytes - queued_bytes_) {
++    InvalidateLocked();
++    return;
++  }
++  queued_bytes_ += data.size();
++  QueueLocked(Append{found->second.id, *settings, found->second.sequence_mode,
++                     std::vector<uint8_t>(data.begin(), data.end())});
++}
++
++void LegacyMseInput::RecordRemove(std::string_view id, double start, double end) {
++  base::AutoLock auto_lock(lock_);
++  const auto found = buffers_.find(id);
++  if (found != buffers_.end()) {
++    QueueLocked(Remove{found->second.id, start, end});
++  }
++}
++
++void LegacyMseInput::RecordDuration(double seconds) {
++  base::AutoLock auto_lock(lock_);
++  QueueLocked(Duration{seconds});
++}
++
++void LegacyMseInput::RecordEndOfStream() {
++  base::AutoLock auto_lock(lock_);
++  QueueLocked(EndOfStream{});
++}
++
++void LegacyMseInput::Invalidate() {
++  base::AutoLock auto_lock(lock_);
++  InvalidateLocked();
++}
++
++void LegacyMseInput::QueueLocked(Operation op) {
++  if (failed_) {
++    return;
++  }
++  if (operations_.size() >= kMaxQueuedOperations) {
++    InvalidateLocked();
++    return;
++  }
++  const bool was_empty = operations_.empty();
++  operations_.push_back(std::move(op));
++  if (was_empty && ready_cb_) {
++    ready_cb_.Run();
++  }
++}
++
++void LegacyMseInput::InvalidateLocked() {
++  if (failed_) {
++    return;
++  }
++  failed_ = true;
++  operations_.clear();
++  buffers_.clear();
++  queued_bytes_ = 0;
++  if (ready_cb_) {
++    ready_cb_.Run();
++  }
++}
++
++}  // namespace media
+diff --git a/media/base/legacy_mse_input.h b/media/base/legacy_mse_input.h
+new file mode 100644
+--- /dev/null
++++ b/media/base/legacy_mse_input.h
+@@ -0,0 +1,124 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef MEDIA_BASE_LEGACY_MSE_INPUT_H_
++#define MEDIA_BASE_LEGACY_MSE_INPUT_H_
++
++#include <cstdint>
++#include <map>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <variant>
++#include <vector>
++
++#include "base/containers/circular_deque.h"
++#include "base/containers/span.h"
++#include "base/functional/callback.h"
++#include "base/memory/ref_counted.h"
++#include "base/synchronization/lock.h"
++#include "media/base/media_export.h"
++#include "ui/gfx/geometry/rect.h"
++
++namespace media {
++
++// Keeps ordered fMP4 input until the renderer can attach an OS PlayReady CDM.
++// The initial append can generate the encrypted event that triggers creation
++// of the CDM. Each append is recorded once, before the Chromium parser reads
++// or modifies its timestamps.
++class MEDIA_EXPORT LegacyMseInput
++    : public base::RefCountedThreadSafe<LegacyMseInput> {
++ public:
++  struct AppendSettings {
++    double timestamp_offset;
++    double window_start;
++    double window_end;
++  };
++  struct AddBuffer {
++    uint32_t id;
++    std::string mime_type;
++  };
++  struct RemoveBuffer {
++    uint32_t id;
++  };
++  struct AbortBuffer {
++    uint32_t id;
++  };
++  struct Append {
++    uint32_t id;
++    AppendSettings settings;
++    bool sequence_mode;
++    std::vector<uint8_t> data;
++  };
++  struct Remove {
++    uint32_t id;
++    double start;
++    double end;
++  };
++  struct Duration {
++    double seconds;
++  };
++  struct EndOfStream {};
++
++  using Operation =
++      std::variant<AddBuffer, RemoveBuffer, AbortBuffer, Append, Remove,
++                   Duration, EndOfStream>;
++  struct ReadResult {
++    std::optional<Operation> operation;
++    bool failed = false;
++  };
++
++  LegacyMseInput();
++
++  // The reader supplies a callback on its own sequence. Input can be queued
++  // from a different sequence. The callback only schedules a read, so that
++  // delivery does not re-enter the demuxer.
++  bool Attach(base::RepeatingClosure ready_cb);
++  void Detach();
++  ReadResult TakeNext();
++  void SetPlaybackBounds(const gfx::Rect& screen_bounds);
++  std::optional<gfx::Rect> TakePlaybackBounds();
++  size_t GetMemoryUsage() const;
++
++  // Called by the demuxer after it accepts an operation.
++  void RecordAdd(std::string_view id,
++                 std::string_view content_type,
++                 std::string_view codecs);
++  void RecordRemoveBuffer(std::string_view id);
++  void RecordAbort(std::string_view id);
++  void RecordMode(std::string_view id, bool sequence_mode);
++  void RecordAppend(std::string_view id,
++                    const std::optional<AppendSettings>& settings,
++                    base::span<const uint8_t> data);
++  void RecordRemove(std::string_view id, double start, double end);
++  void RecordDuration(double seconds);
++  void RecordEndOfStream();
++  void Invalidate();
++
++ private:
++  friend class base::RefCountedThreadSafe<LegacyMseInput>;
++  struct Buffer {
++    uint32_t id;
++    bool sequence_mode = false;
++  };
++
++  ~LegacyMseInput();
++  void QueueLocked(Operation op) EXCLUSIVE_LOCKS_REQUIRED(lock_);
++  void InvalidateLocked() EXCLUSIVE_LOCKS_REQUIRED(lock_);
++
++  mutable base::Lock lock_;
++  base::circular_deque<Operation> operations_ GUARDED_BY(lock_);
++  std::map<std::string, Buffer, std::less<>> buffers_ GUARDED_BY(lock_);
++  base::RepeatingClosure ready_cb_ GUARDED_BY(lock_);
++  gfx::Rect playback_bounds_ GUARDED_BY(lock_);
++  bool playback_bounds_changed_ GUARDED_BY(lock_) = false;
++  size_t queued_bytes_ GUARDED_BY(lock_) = 0;
++  uint32_t next_id_ GUARDED_BY(lock_) = 1;
++  bool failed_ GUARDED_BY(lock_) = false;
++  bool consumed_input_ GUARDED_BY(lock_) = false;
++};
++
++}  // namespace media
++
++#endif  // MEDIA_BASE_LEGACY_MSE_INPUT_H_
 diff --git a/media/renderers/win/media_foundation_native_mse.cc b/media/renderers/win/media_foundation_native_mse.cc
 new file mode 100644
 --- /dev/null
@@ -1606,165 +3026,3 @@ new file mode 100644
 +}  // namespace media
 +
 +#endif  // MEDIA_RENDERERS_WIN_MEDIA_FOUNDATION_NATIVE_MSE_H_
-diff --git a/media/renderers/win/media_foundation_renderer.cc b/media/renderers/win/media_foundation_renderer.cc
---- a/media/renderers/win/media_foundation_renderer.cc
-+++ b/media/renderers/win/media_foundation_renderer.cc
-@@ -41,6 +41,7 @@
- #include "media/base/win/hresults.h"
- #include "media/base/win/mf_helpers.h"
- #include "media/base/win/mf_initializer.h"
-+#include "media/renderers/win/media_foundation_native_mse.h"
- 
- namespace media {
- 
-@@ -626,6 +627,7 @@
-     mf_media_engine_->Shutdown();
-   }
- 
-+  native_mse_.reset();
-   if (mf_source_) {
-     mf_source_->DetachResource();
-   }
-@@ -661,9 +663,38 @@
-   }
- 
-   SetVolume(volume_);
-+  if (native_mse_) {
-+    native_mse_init_cb_ = std::move(init_cb);
-+    native_mse_open_timer_.Start(
-+        FROM_HERE, base::Seconds(15), this,
-+        &MediaFoundationRenderer::OnNativeMseOpenTimeout);
-+    return;
-+  }
-   std::move(init_cb).Run(PIPELINE_OK);
- }
- 
-+MediaFoundationNativeMse* MediaFoundationRenderer::GetNativeMse() {
-+  DCHECK(task_runner_->RunsTasksInCurrentSequence());
-+  if (!native_mse_ || native_mse_init_cb_ || had_error_ ||
-+      native_mse_->has_timed_out()) {
-+    return nullptr;
-+  }
-+  return native_mse_.get();
-+}
-+
-+void MediaFoundationRenderer::OnNativeMseOpen() {
-+  native_mse_open_timer_.Stop();
-+  if (native_mse_init_cb_) {
-+    std::move(native_mse_init_cb_).Run(PIPELINE_OK);
-+  }
-+}
-+
-+void MediaFoundationRenderer::OnNativeMseOpenTimeout() {
-+  OnError(PIPELINE_ERROR_INITIALIZATION_FAILED,
-+          ErrorReason::kFailedToSetSourceOnMediaEngine,
-+          HRESULT_FROM_WIN32(ERROR_TIMEOUT), std::move(native_mse_init_cb_));
-+}
-+
- HRESULT MediaFoundationRenderer::CreateMediaEngine(
-     MediaResource* media_resource) {
-   DVLOG_FUNC(1);
-@@ -673,7 +704,9 @@
- 
-   // Set `cdm_proxy_` early on so errors can be reported via the CDM for better
-   // error aggregation. See `CdmDocumentServiceImpl::OnCdmEvent()`.
--  if (cdm_context_) {
-+  const bool use_native_mse =
-+      cdm_context_ && cdm_context_->RequiresNativeMediaFoundationSource();
-+  if (cdm_context_ && !use_native_mse) {
-     cdm_proxy_ = cdm_context_->GetMediaFoundationCdmProxy();
-     if (!cdm_proxy_) {
-       DLOG(ERROR) << __func__ << ": CDM does not support MF CDM interface";
-@@ -768,6 +801,19 @@
-   // the topology is loading.
-   RETURN_IF_FAILED(mf_media_engine_->SetDefaultPlaybackRate(0.0));
- 
-+  if (use_native_mse) {
-+    if (video_decoder_config) {
-+      RETURN_IF_FAILED(SetDCompModeInternal());
-+    }
-+    auto native_mse = std::make_unique<MediaFoundationNativeMse>();
-+    RETURN_IF_FAILED(native_mse->Initialize(
-+        class_factory.Get(), mf_media_engine_.Get(),
-+        mf_media_engine_extension_.Get(), *cdm_context_,
-+        base::BindOnce(&MediaFoundationRenderer::OnNativeMseOpen, weak_this)));
-+    native_mse_ = std::move(native_mse);
-+    return S_OK;
-+  }
-+
-   RETURN_IF_FAILED(MakeAndInitialize<MediaFoundationSourceWrapper>(
-       &mf_source_, media_resource, media_log_.get(), task_runner_));
- 
-@@ -1019,6 +1065,12 @@
-     return;
-   }
- 
-+  if (mf_media_engine_ && cdm_context->RequiresNativeMediaFoundationSource()) {
-+    // Legacy PlayReady requires the OS source and must be selected before the
-+    // Media Engine is initialized.
-+    std::move(cdm_attached_cb).Run(false);
-+    return;
-+  }
-   cdm_context_ = cdm_context;
- 
-   if (waiting_for_mf_cdm_) {
-@@ -1079,7 +1131,9 @@
-   DVLOG_IF(1, FAILED(hr)) << "Failed to pause playback on flush: "
-                           << PrintHr(hr);
- 
--  mf_source_->FlushStreams();
-+  if (mf_source_) {
-+    mf_source_->FlushStreams();
-+  }
-   std::move(flush_cb).Run();
- }
- 
-@@ -1538,7 +1592,9 @@
-                    dxgi_device_manager_.Get(), virtual_video_window_);
- 
-   StopSendingStatistics(StopSendingStatisticsReason::kPlaybackError);
--  OnError(status, ErrorReason::kOnPlaybackError, hr);
-+  native_mse_open_timer_.Stop();
-+  OnError(status, ErrorReason::kOnPlaybackError, hr,
-+          std::move(native_mse_init_cb_));
- }
- 
- void MediaFoundationRenderer::OnPlaybackEnded() {
-diff --git a/media/renderers/win/media_foundation_renderer.h b/media/renderers/win/media_foundation_renderer.h
---- a/media/renderers/win/media_foundation_renderer.h
-+++ b/media/renderers/win/media_foundation_renderer.h
-@@ -37,6 +37,7 @@
- 
- namespace media {
- 
-+class MediaFoundationNativeMse;
- class MediaLog;
- 
- // MediaFoundationRenderer bridges the Renderer and Windows MFMediaEngine
-@@ -123,6 +124,7 @@
-   void SetGpuProcessAdapterLuid(LUID gpu_process_adapter_luid);
-   void SetTargetWindowRect(const gfx::Rect& target_window_rect);
- 
-+  MediaFoundationNativeMse* GetNativeMse();
-   MediaEngineNotifyImpl* GetMediaEngineNotifyForTesting() const;
- 
-  private:
-@@ -135,6 +137,8 @@
-   };
- 
-   HRESULT CreateMediaEngine(MediaResource* media_resource);
-+  void OnNativeMseOpen();
-+  void OnNativeMseOpenTimeout();
-   HRESULT InitializeDXGIDeviceManager();
-   HRESULT InitializeVirtualVideoWindow();
- 
-@@ -212,6 +216,9 @@
-   Microsoft::WRL::ComPtr<MediaEngineNotifyImpl> mf_media_engine_notify_;
-   Microsoft::WRL::ComPtr<MediaEngineExtension> mf_media_engine_extension_;
-   Microsoft::WRL::ComPtr<MediaFoundationSourceWrapper> mf_source_;
-+  std::unique_ptr<MediaFoundationNativeMse> native_mse_;
-+  PipelineStatusCallback native_mse_init_cb_;
-+  base::OneShotTimer native_mse_open_timer_;
- 
-   // This enables MFMediaEngine to use hardware acceleration for video decoding
-   // and video processing.

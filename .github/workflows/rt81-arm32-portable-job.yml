@@ -124,7 +124,13 @@ jobs:
             'legacy_mse_input', 'media_resource', 'chunk_demuxer',
             'web_source_buffer_impl', 'mojo_cdm', 'mojo_cdm_service',
             'media_foundation_native_mse', 'media_foundation_renderer',
-            'media_foundation_renderer_client', 'media_foundation_renderer_wrapper'
+            'media_foundation_renderer_client', 'media_foundation_renderer_wrapper',
+            'content_protection_window', 'media_interface_proxy',
+            'cdm_registry_impl', 'key_system_support_win', 'cdm_registration',
+            'key_system_support_update', 'media_factory', 'demuxer_manager',
+            'mf_feature_checks', 'media_foundation_cdm_factory',
+            'media_foundation_service', 'media_video_visibility_tracker',
+            'html_video_element', 'web_media_player_impl'
           )
           $pattern = '^(obj/[^:]+/(?:' + ($objectNames -join '|') + ')\.obj):'
           $objects = & $ninja -C $env:CHROMIUM_OUT -t targets all |
