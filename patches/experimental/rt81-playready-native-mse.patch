@@ -1,3 +1,920 @@
+diff --git a/media/base/BUILD.gn b/media/base/BUILD.gn
+--- a/media/base/BUILD.gn
++++ b/media/base/BUILD.gn
+@@ -215,6 +215,8 @@
+     "key_systems_impl.h",
+     "key_systems_support_registration.cc",
+     "key_systems_support_registration.h",
++    "legacy_mse_input.cc",
++    "legacy_mse_input.h",
+     "limiting_audio_queue.cc",
+     "limiting_audio_queue.h",
+     "limits.h",
+diff --git a/media/base/legacy_mse_input.cc b/media/base/legacy_mse_input.cc
+new file mode 100644
+--- /dev/null
++++ b/media/base/legacy_mse_input.cc
+@@ -0,0 +1,185 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "media/base/legacy_mse_input.h"
++
++#include <utility>
++
++#include "base/strings/strcat.h"
++#include "base/task/bind_post_task.h"
++
++namespace media {
++namespace {
++
++constexpr size_t kMaxAppendSize = 16 * 1024 * 1024;
++constexpr size_t kMaxQueuedBytes = 32 * 1024 * 1024;
++constexpr size_t kMaxQueuedOperations = 512;
++constexpr size_t kMaxSourceBuffers = 8;
++
++}  // namespace
++
++LegacyMseInput::LegacyMseInput() = default;
++LegacyMseInput::~LegacyMseInput() = default;
++
++bool LegacyMseInput::Attach(base::RepeatingClosure ready_cb) {
++  base::AutoLock auto_lock(lock_);
++  if (!ready_cb || ready_cb_ || failed_ || consumed_input_) {
++    return false;
++  }
++  ready_cb_ = base::BindPostTaskToCurrentDefault(std::move(ready_cb));
++  if (!operations_.empty()) {
++    ready_cb_.Run();
++  }
++  return true;
++}
++
++void LegacyMseInput::Detach() {
++  base::AutoLock auto_lock(lock_);
++  ready_cb_.Reset();
++  if (consumed_input_) {
++    InvalidateLocked();
++  }
++}
++
++LegacyMseInput::ReadResult LegacyMseInput::TakeNext() {
++  base::AutoLock auto_lock(lock_);
++  if (failed_) {
++    return {.operation = std::nullopt, .failed = true};
++  }
++  if (!ready_cb_ || operations_.empty()) {
++    return {};
++  }
++  auto op = std::move(operations_.front());
++  operations_.pop_front();
++  if (const auto* append = std::get_if<Append>(&op)) {
++    queued_bytes_ -= append->data.size();
++  }
++  consumed_input_ = true;
++  return {.operation = std::move(op)};
++}
++
++size_t LegacyMseInput::GetMemoryUsage() const {
++  base::AutoLock auto_lock(lock_);
++  return queued_bytes_;
++}
++
++void LegacyMseInput::RecordAdd(std::string_view id,
++                                std::string_view content_type,
++                                std::string_view codecs) {
++  base::AutoLock auto_lock(lock_);
++  if (failed_) {
++    return;
++  }
++  if (buffers_.size() >= kMaxSourceBuffers ||
++      (content_type != "audio/mp4" && content_type != "video/mp4") ||
++      codecs.size() > 450 || next_id_ == 0) {
++    InvalidateLocked();
++    return;
++  }
++
++  const uint32_t buffer_id = next_id_++;
++  buffers_.emplace(std::string(id), Buffer{buffer_id});
++  std::string mime = codecs.empty()
++                         ? std::string(content_type)
++                         : base::StrCat({content_type, "; codecs=\"", codecs,
++                                         "\""});
++  QueueLocked(AddBuffer{buffer_id, std::move(mime)});
++}
++
++void LegacyMseInput::RecordRemoveBuffer(std::string_view id) {
++  base::AutoLock auto_lock(lock_);
++  auto found = buffers_.find(id);
++  if (found != buffers_.end()) {
++    const uint32_t buffer_id = found->second.id;
++    buffers_.erase(found);
++    QueueLocked(RemoveBuffer{buffer_id});
++  }
++}
++
++void LegacyMseInput::RecordAbort(std::string_view id) {
++  base::AutoLock auto_lock(lock_);
++  const auto found = buffers_.find(id);
++  if (found != buffers_.end()) {
++    QueueLocked(AbortBuffer{found->second.id});
++  }
++}
++
++void LegacyMseInput::RecordMode(std::string_view id, bool sequence_mode) {
++  base::AutoLock auto_lock(lock_);
++  const auto found = buffers_.find(id);
++  if (found != buffers_.end()) {
++    found->second.sequence_mode = sequence_mode;
++  }
++}
++
++void LegacyMseInput::RecordAppend(std::string_view id,
++                                  const std::optional<AppendSettings>& settings,
++                                  base::span<const uint8_t> data) {
++  base::AutoLock auto_lock(lock_);
++  if (failed_) {
++    return;
++  }
++  const auto found = buffers_.find(id);
++  if (!settings || found == buffers_.end() || data.size() > kMaxAppendSize ||
++      data.size() > kMaxQueuedBytes - queued_bytes_) {
++    InvalidateLocked();
++    return;
++  }
++  queued_bytes_ += data.size();
++  QueueLocked(Append{found->second.id, *settings, found->second.sequence_mode,
++                     std::vector<uint8_t>(data.begin(), data.end())});
++}
++
++void LegacyMseInput::RecordRemove(std::string_view id, double start, double end) {
++  base::AutoLock auto_lock(lock_);
++  const auto found = buffers_.find(id);
++  if (found != buffers_.end()) {
++    QueueLocked(Remove{found->second.id, start, end});
++  }
++}
++
++void LegacyMseInput::RecordDuration(double seconds) {
++  base::AutoLock auto_lock(lock_);
++  QueueLocked(Duration{seconds});
++}
++
++void LegacyMseInput::RecordEndOfStream() {
++  base::AutoLock auto_lock(lock_);
++  QueueLocked(EndOfStream{});
++}
++
++void LegacyMseInput::Invalidate() {
++  base::AutoLock auto_lock(lock_);
++  InvalidateLocked();
++}
++
++void LegacyMseInput::QueueLocked(Operation op) {
++  if (failed_) {
++    return;
++  }
++  if (operations_.size() >= kMaxQueuedOperations) {
++    InvalidateLocked();
++    return;
++  }
++  const bool was_empty = operations_.empty();
++  operations_.push_back(std::move(op));
++  if (was_empty && ready_cb_) {
++    ready_cb_.Run();
++  }
++}
++
++void LegacyMseInput::InvalidateLocked() {
++  if (failed_) {
++    return;
++  }
++  failed_ = true;
++  operations_.clear();
++  buffers_.clear();
++  queued_bytes_ = 0;
++  if (ready_cb_) {
++    ready_cb_.Run();
++  }
++}
++
++}  // namespace media
+diff --git a/media/base/legacy_mse_input.h b/media/base/legacy_mse_input.h
+new file mode 100644
+--- /dev/null
++++ b/media/base/legacy_mse_input.h
+@@ -0,0 +1,119 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef MEDIA_BASE_LEGACY_MSE_INPUT_H_
++#define MEDIA_BASE_LEGACY_MSE_INPUT_H_
++
++#include <cstdint>
++#include <map>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <variant>
++#include <vector>
++
++#include "base/containers/circular_deque.h"
++#include "base/containers/span.h"
++#include "base/functional/callback.h"
++#include "base/memory/ref_counted.h"
++#include "base/synchronization/lock.h"
++#include "media/base/media_export.h"
++
++namespace media {
++
++// Keeps ordered fMP4 input until the renderer can attach an OS PlayReady CDM.
++// The initial append can generate the encrypted event that triggers creation
++// of the CDM. Each append is recorded once, before the Chromium parser reads
++// or modifies its timestamps.
++class MEDIA_EXPORT LegacyMseInput
++    : public base::RefCountedThreadSafe<LegacyMseInput> {
++ public:
++  struct AppendSettings {
++    double timestamp_offset;
++    double window_start;
++    double window_end;
++  };
++  struct AddBuffer {
++    uint32_t id;
++    std::string mime_type;
++  };
++  struct RemoveBuffer {
++    uint32_t id;
++  };
++  struct AbortBuffer {
++    uint32_t id;
++  };
++  struct Append {
++    uint32_t id;
++    AppendSettings settings;
++    bool sequence_mode;
++    std::vector<uint8_t> data;
++  };
++  struct Remove {
++    uint32_t id;
++    double start;
++    double end;
++  };
++  struct Duration {
++    double seconds;
++  };
++  struct EndOfStream {};
++
++  using Operation =
++      std::variant<AddBuffer, RemoveBuffer, AbortBuffer, Append, Remove,
++                   Duration, EndOfStream>;
++  struct ReadResult {
++    std::optional<Operation> operation;
++    bool failed = false;
++  };
++
++  LegacyMseInput();
++
++  // The reader supplies a callback on its own sequence. Input can be queued
++  // from a different sequence. The callback only schedules a read, so that
++  // delivery does not re-enter the demuxer.
++  bool Attach(base::RepeatingClosure ready_cb);
++  void Detach();
++  ReadResult TakeNext();
++  size_t GetMemoryUsage() const;
++
++  // Called by the demuxer after it accepts an operation.
++  void RecordAdd(std::string_view id,
++                 std::string_view content_type,
++                 std::string_view codecs);
++  void RecordRemoveBuffer(std::string_view id);
++  void RecordAbort(std::string_view id);
++  void RecordMode(std::string_view id, bool sequence_mode);
++  void RecordAppend(std::string_view id,
++                    const std::optional<AppendSettings>& settings,
++                    base::span<const uint8_t> data);
++  void RecordRemove(std::string_view id, double start, double end);
++  void RecordDuration(double seconds);
++  void RecordEndOfStream();
++  void Invalidate();
++
++ private:
++  friend class base::RefCountedThreadSafe<LegacyMseInput>;
++  struct Buffer {
++    uint32_t id;
++    bool sequence_mode = false;
++  };
++
++  ~LegacyMseInput();
++  void QueueLocked(Operation op) EXCLUSIVE_LOCKS_REQUIRED(lock_);
++  void InvalidateLocked() EXCLUSIVE_LOCKS_REQUIRED(lock_);
++
++  mutable base::Lock lock_;
++  base::circular_deque<Operation> operations_ GUARDED_BY(lock_);
++  std::map<std::string, Buffer, std::less<>> buffers_ GUARDED_BY(lock_);
++  base::RepeatingClosure ready_cb_ GUARDED_BY(lock_);
++  size_t queued_bytes_ GUARDED_BY(lock_) = 0;
++  uint32_t next_id_ GUARDED_BY(lock_) = 1;
++  bool failed_ GUARDED_BY(lock_) = false;
++  bool consumed_input_ GUARDED_BY(lock_) = false;
++};
++
++}  // namespace media
++
++#endif  // MEDIA_BASE_LEGACY_MSE_INPUT_H_
+diff --git a/media/base/media_resource.cc b/media/base/media_resource.cc
+--- a/media/base/media_resource.cc
++++ b/media/base/media_resource.cc
+@@ -5,6 +5,7 @@
+ #include "media/base/media_resource.h"
+ 
+ #include "base/no_destructor.h"
++#include "media/base/legacy_mse_input.h"
+ #include "net/cookies/site_for_cookies.h"
+ #include "net/storage_access_api/status.h"
+ #include "url/gurl.h"
+@@ -16,6 +17,10 @@
+ 
+ MediaResource::~MediaResource() = default;
+ 
++scoped_refptr<LegacyMseInput> MediaResource::GetLegacyMseInput() {
++  return nullptr;
++}
++
+ DemuxerStream* MediaResource::GetFirstStream(DemuxerStream::Type type) {
+   const auto& streams = GetAllStreams();
+   for (media::DemuxerStream* stream : streams) {
+diff --git a/media/base/media_resource.h b/media/base/media_resource.h
+--- a/media/base/media_resource.h
++++ b/media/base/media_resource.h
+@@ -7,11 +7,14 @@
+ 
+ #include <vector>
+ 
++#include "base/memory/scoped_refptr.h"
+ #include "media/base/demuxer_stream.h"
+ #include "media/base/media_export.h"
+ 
+ namespace media {
+ 
++class LegacyMseInput;
++
+ // Abstract class that defines how to retrieve "media resources" in
+ // DemuxerStream form.
+ //
+@@ -36,6 +39,10 @@
+   //   some previously existing streams inaccessible/unavailable.
+   virtual std::vector<DemuxerStream*> GetAllStreams() = 0;
+ 
++  // Available only for Media Source input that can be forwarded to a legacy
++  // platform CDM's protected engine.
++  virtual scoped_refptr<LegacyMseInput> GetLegacyMseInput();
++
+   // A helper function that return the first stream of the given `type` if one
+   // exists or a null pointer if there is no streams of that type.
+   DemuxerStream* GetFirstStream(DemuxerStream::Type type);
+diff --git a/media/filters/chunk_demuxer.cc b/media/filters/chunk_demuxer.cc
+--- a/media/filters/chunk_demuxer.cc
++++ b/media/filters/chunk_demuxer.cc
+@@ -16,6 +16,7 @@
+ #include "base/strings/string_number_conversions.h"
+ #include "base/task/bind_post_task.h"
+ #include "base/trace_event/trace_event.h"
++#include "build/build_config.h"
+ #include "media/base/audio_decoder_config.h"
+ #include "media/base/demuxer.h"
+ #include "media/base/media_tracks.h"
+@@ -30,8 +31,21 @@
+ #include "media/filters/stream_parser_factory.h"
+ #include "third_party/perfetto/include/perfetto/tracing/track.h"
+ 
++#if BUILDFLAG(IS_WIN) && defined(ARCH_CPU_ARMEL)
++#include "base/win/windows_version.h"
++#endif
++
+ namespace {
+ 
++scoped_refptr<media::LegacyMseInput> CreateLegacyMseInput() {
++#if BUILDFLAG(IS_WIN) && defined(ARCH_CPU_ARMEL)
++  if (base::win::GetVersion() == base::win::Version::WIN8_1) {
++    return base::MakeRefCounted<media::LegacyMseInput>();
++  }
++#endif
++  return nullptr;
++}
++
+ // Helper to attempt construction of a StreamParser specific to |content_type|
+ // and |codecs|.
+ // TODO(wolenetz): Consider relocating this to StreamParserFactory in
+@@ -451,7 +465,8 @@
+     base::RepeatingClosure progress_cb,
+     EncryptedMediaInitDataCB encrypted_media_init_data_cb,
+     MediaLog* media_log)
+-    : open_cb_(std::move(open_cb)),
++    : legacy_mse_input_(CreateLegacyMseInput()),
++      open_cb_(std::move(open_cb)),
+       progress_cb_(std::move(progress_cb)),
+       encrypted_media_init_data_cb_(std::move(encrypted_media_init_data_cb)),
+       media_log_(media_log) {
+@@ -460,6 +475,10 @@
+   MEDIA_LOG(INFO, media_log_) << GetDisplayName();
+ }
+ 
++scoped_refptr<LegacyMseInput> ChunkDemuxer::GetLegacyMseInput() {
++  return legacy_mse_input_;
++}
++
+ std::string ChunkDemuxer::GetDisplayName() const {
+   return "ChunkDemuxer";
+ }
+@@ -584,6 +603,9 @@
+     mem += s->GetMemoryUsage();
+   for (const auto& s : video_streams_)
+     mem += s->GetMemoryUsage();
++  if (legacy_mse_input_) {
++    mem += legacy_mse_input_->GetMemoryUsage();
++  }
+   return mem;
+ }
+ 
+@@ -711,8 +733,12 @@
+     return ChunkDemuxer::kNotSupported;
+   }
+ 
+-  return AddIdInternal(id, std::move(stream_parser),
+-                       ExpectedCodecs(content_type, codecs));
++  const Status status = AddIdInternal(id, std::move(stream_parser),
++                                      ExpectedCodecs(content_type, codecs));
++  if (status == kOk && legacy_mse_input_) {
++    legacy_mse_input_->RecordAdd(id, content_type, codecs);
++  }
++  return status;
+ }
+ 
+ #if BUILDFLAG(ENABLE_HLS_DEMUXER)
+@@ -802,6 +828,9 @@
+   base::AutoLock auto_lock(lock_);
+   CHECK(IsValidId_Locked(id));
+ 
++  if (legacy_mse_input_) {
++    legacy_mse_input_->RecordRemoveBuffer(id);
++  }
+   source_state_map_.erase(id);
+   pending_source_init_ids_.erase(id);
+   // Remove demuxer streams created for this id.
+@@ -914,8 +943,10 @@
+   return itr->second->EvictCodedFrames(currentMediaTime, newDataSize);
+ }
+ 
+-bool ChunkDemuxer::AppendToParseBuffer(const std::string& id,
+-                                       base::span<const uint8_t> data) {
++bool ChunkDemuxer::AppendToParseBuffer(
++    const std::string& id,
++    base::span<const uint8_t> data,
++    const std::optional<LegacyMseInput::AppendSettings>& native_append) {
+   DVLOG(1) << "AppendToParseBuffer(" << id << ", " << data.size() << ")";
+ 
+   DCHECK(!id.empty());
+@@ -944,6 +975,9 @@
+           // occur if the underlying parse fails.
+           return false;
+         }
++        if (legacy_mse_input_) {
++          legacy_mse_input_->RecordAppend(id, native_append, data);
++        }
+         break;
+ 
+       case PARSE_ERROR:
+@@ -1100,6 +1134,9 @@
+   source_state_map_[id]->ResetParserState(append_window_start,
+                                           append_window_end,
+                                           timestamp_offset);
++  if (legacy_mse_input_) {
++    legacy_mse_input_->RecordAbort(id);
++  }
+   // ResetParserState can possibly emit some buffers.
+   // Need to check whether seeking can be completed.
+   if (old_waiting_for_data && !IsSeekWaitingForData_Locked() && seek_cb_)
+@@ -1126,6 +1163,9 @@
+     return;
+ 
+   source_state_map_[id]->Remove(start, end, duration_);
++  if (legacy_mse_input_) {
++    legacy_mse_input_->RecordRemove(id, start.InSecondsF(), end.InSecondsF());
++  }
+   host_->OnBufferedTimeRangesChanged(GetBufferedRanges_Locked());
+ }
+ 
+@@ -1176,6 +1216,9 @@
+   DCHECK(stream_parser);
+   source_state_map_[id]->ChangeType(std::move(stream_parser),
+                                     ExpectedCodecs(content_type, codecs));
++  if (legacy_mse_input_) {
++    legacy_mse_input_->Invalidate();
++  }
+ }
+ 
+ double ChunkDemuxer::GetDuration() {
+@@ -1232,6 +1275,9 @@
+ 
+   DCHECK(duration_td.is_positive());
+ 
++  if (legacy_mse_input_) {
++    legacy_mse_input_->RecordDuration(duration);
++  }
+   user_specified_duration_ = duration;
+   duration_ = duration_td;
+   host_->SetDuration(duration_);
+@@ -1266,6 +1312,9 @@
+   DCHECK_NE(state_, ENDED);
+ 
+   source_state_map_[id]->SetSequenceMode(sequence_mode);
++  if (legacy_mse_input_) {
++    legacy_mse_input_->RecordMode(id, sequence_mode);
++  }
+ }
+ 
+ void ChunkDemuxer::SetGroupStartTimestampIfInSequenceMode(
+@@ -1316,6 +1365,9 @@
+     return;
+   }
+ 
++  if (legacy_mse_input_) {
++    legacy_mse_input_->RecordEndOfStream();
++  }
+   ChangeState_Locked(ENDED);
+   DecreaseDurationIfNecessary();
+ 
+@@ -1350,6 +1402,9 @@
+   if (state_ == SHUTDOWN)
+     return;
+ 
++  if (legacy_mse_input_) {
++    legacy_mse_input_->Invalidate();
++  }
+   ShutdownAllStreams();
+ 
+   ChangeState_Locked(SHUTDOWN);
+@@ -1385,6 +1440,9 @@
+ 
+ void ChunkDemuxer::ReportError_Locked(PipelineStatus error) {
+   DVLOG(1) << "ReportError_Locked(" << error << ")";
++  if (legacy_mse_input_) {
++    legacy_mse_input_->Invalidate();
++  }
+   lock_.AssertAcquired();
+   DCHECK(error != PIPELINE_OK);
+ 
+diff --git a/media/filters/chunk_demuxer.h b/media/filters/chunk_demuxer.h
+--- a/media/filters/chunk_demuxer.h
++++ b/media/filters/chunk_demuxer.h
+@@ -20,6 +20,7 @@
+ #include "base/thread_annotations.h"
+ #include "base/time/time.h"
+ #include "media/base/demuxer.h"
++#include "media/base/legacy_mse_input.h"
+ #include "media/base/demuxer_stream.h"
+ #include "media/base/media_tracks.h"
+ #include "media/base/ranges.h"
+@@ -242,6 +243,8 @@
+       const override;
+   void AbortPendingReads() override;
+ 
++  scoped_refptr<LegacyMseInput> GetLegacyMseInput() override;
++
+   // ChunkDemuxer reads are abortable. StartWaitingForSeek() and
+   // CancelPendingSeek() always abort pending and future reads until the
+   // expected seek occurs, so that ChunkDemuxer can stay synchronized with the
+@@ -324,8 +327,11 @@
+   // per the MSE specification. App could use a back-off and retry strategy or
+   // otherwise alter their behavior to attempt to buffer media for further
+   // playback.
+-  [[nodiscard]] bool AppendToParseBuffer(const std::string& id,
+-                                         base::span<const uint8_t> data);
++  [[nodiscard]] bool AppendToParseBuffer(
++      const std::string& id,
++      base::span<const uint8_t> data,
++      const std::optional<LegacyMseInput::AppendSettings>& native_append =
++          std::nullopt);
+ 
+   // Tells the stream parser for the source buffer associated with `id` to parse
+   // more of the data previously sent to it from this object's
+@@ -535,6 +541,7 @@
+   void RunSeekCB_Locked(PipelineStatus status);
+ 
+   mutable base::Lock lock_;
++  const scoped_refptr<LegacyMseInput> legacy_mse_input_;
+   State state_ = WAITING_FOR_INIT;
+   bool cancel_next_seek_ = false;
+ 
+diff --git a/media/mojo/clients/mojo_cdm.cc b/media/mojo/clients/mojo_cdm.cc
+--- a/media/mojo/clients/mojo_cdm.cc
++++ b/media/mojo/clients/mojo_cdm.cc
+@@ -64,6 +64,8 @@
+ #if BUILDFLAG(IS_WIN)
+       requires_media_foundation_renderer_(
+           cdm_context->requires_media_foundation_renderer),
++      requires_native_media_foundation_source_(
++          cdm_context->requires_native_media_foundation_source),
+ #endif  // BUILDFLAG(IS_WIN)
+       cdm_config_(cdm_config),
+       session_message_cb_(session_message_cb),
+@@ -318,6 +320,10 @@
+            << requires_media_foundation_renderer_;
+   return requires_media_foundation_renderer_;
+ }
++
++bool MojoCdm::RequiresNativeMediaFoundationSource() const {
++  return requires_native_media_foundation_source_;
++}
+ #endif  // BUILDFLAG(IS_WIN)
+ 
+ void MojoCdm::OnSessionMessage(const std::string& session_id,
+diff --git a/media/mojo/clients/mojo_cdm.h b/media/mojo/clients/mojo_cdm.h
+--- a/media/mojo/clients/mojo_cdm.h
++++ b/media/mojo/clients/mojo_cdm.h
+@@ -86,6 +86,7 @@
+   std::optional<base::UnguessableToken> GetCdmId() const final;
+ #if BUILDFLAG(IS_WIN)
+   bool RequiresMediaFoundationRenderer() final;
++  bool RequiresNativeMediaFoundationSource() const final;
+ #endif  // BUILDFLAG(IS_WIN)
+ 
+  private:
+@@ -150,6 +151,7 @@
+ 
+ #if BUILDFLAG(IS_WIN)
+   bool requires_media_foundation_renderer_ GUARDED_BY(lock_) = false;
++  const bool requires_native_media_foundation_source_;
+ #endif  // BUILDFLAG(IS_WIN)
+ 
+   CdmConfig cdm_config_;
+diff --git a/media/mojo/clients/win/media_foundation_renderer_client.cc b/media/mojo/clients/win/media_foundation_renderer_client.cc
+--- a/media/mojo/clients/win/media_foundation_renderer_client.cc
++++ b/media/mojo/clients/win/media_foundation_renderer_client.cc
+@@ -5,20 +5,63 @@
+ #include "media/mojo/clients/win/media_foundation_renderer_client.h"
+ 
+ #include <utility>
++#include <variant>
+ 
+ #include "base/functional/callback_helpers.h"
+ #include "base/task/bind_post_task.h"
+ #include "base/task/sequenced_task_runner.h"
++#include "media/base/cdm_context.h"
++#include "media/base/legacy_mse_input.h"
+ #include "media/base/media_log.h"
+ #include "media/base/win/mf_feature_checks.h"
+ #include "media/base/win/mf_helpers.h"
+ #include "media/mojo/mojom/speech_recognition_service.mojom.h"
+ #include "media/renderers/win/media_foundation_renderer.h"
++#include "mojo/public/cpp/base/big_buffer.h"
+ #include "mojo/public/cpp/bindings/callback_helpers.h"
+ #include "mojo/public/cpp/bindings/pending_remote.h"
+ #include "mojo/public/cpp/bindings/remote.h"
+ 
+ namespace media {
++namespace {
++
++struct ToLegacyMseMojoOperation {
++  mojom::LegacyMseOperationPtr operator()(LegacyMseInput::AddBuffer op) const {
++    return mojom::LegacyMseOperation::NewAddBuffer(
++        mojom::LegacyMseSourceBuffer::New(op.id, std::move(op.mime_type)));
++  }
++
++  mojom::LegacyMseOperationPtr operator()(LegacyMseInput::RemoveBuffer op) const {
++    return mojom::LegacyMseOperation::NewRemoveBuffer(op.id);
++  }
++
++  mojom::LegacyMseOperationPtr operator()(LegacyMseInput::AbortBuffer op) const {
++    return mojom::LegacyMseOperation::NewAbortBuffer(op.id);
++  }
++
++  mojom::LegacyMseOperationPtr operator()(const LegacyMseInput::Append& op) const {
++    return mojom::LegacyMseOperation::NewAppend(mojom::LegacyMseAppend::New(
++        op.id, op.settings.timestamp_offset, op.settings.window_start,
++        op.settings.window_end, op.sequence_mode,
++        mojo_base::BigBuffer(base::span(op.data))));
++  }
++
++  mojom::LegacyMseOperationPtr operator()(LegacyMseInput::Remove op) const {
++    return mojom::LegacyMseOperation::NewRemove(
++        mojom::LegacyMseRemove::New(op.id, op.start, op.end));
++  }
++
++  mojom::LegacyMseOperationPtr operator()(LegacyMseInput::Duration op) const {
++    return mojom::LegacyMseOperation::NewDuration(op.seconds);
++  }
++
++  mojom::LegacyMseOperationPtr operator()(LegacyMseInput::EndOfStream) const {
++    return mojom::LegacyMseOperation::NewEndOfStream(
++        mojom::LegacyMseEndOfStream::kSuccess);
++  }
++};
++
++}  // namespace
+ 
+ #define REPORT_ERROR_REASON(reason)           \
+   MediaFoundationRenderer::ReportErrorReason( \
+@@ -46,6 +89,7 @@
+ 
+ MediaFoundationRendererClient::~MediaFoundationRendererClient() {
+   DVLOG_FUNC(1);
++  DetachLegacyMseInput();
+   SignalMediaPlayingStateChange(false);
+ }
+ 
+@@ -66,6 +110,15 @@
+     return;
+   }
+ 
++  if (cdm_context_ && cdm_context_->RequiresNativeMediaFoundationSource()) {
++    legacy_mse_input_ = media_resource->GetLegacyMseInput();
++    if (!legacy_mse_input_) {
++      std::move(init_cb).Run({PIPELINE_ERROR_INITIALIZATION_FAILED,
++                              "Legacy PlayReady requires fMP4 Media Source"});
++      return;
++    }
++  }
++
+   // Consume and bind the delayed PendingRemote and PendingReceiver now that
+   // we are on |media_task_runner_|.
+   renderer_extension_.Bind(std::move(pending_renderer_extension_),
+@@ -169,6 +222,7 @@
+ void MediaFoundationRendererClient::OnError(PipelineStatus status) {
+   DVLOG_FUNC(1) << "status=" << status;
+ 
++  DetachLegacyMseInput();
+   SignalMediaPlayingStateChange(false);
+ 
+   // When hardware context reset happens, presenting the `dcomp_video_frame_`
+@@ -270,30 +324,82 @@
+     return;
+   }
+ 
+-  if (!has_video_) {
+-    std::move(init_cb_).Run(PIPELINE_OK);
++  if (has_video_) {
++    // For playback with video, initialize the protected composition surface.
++    bool success = dcomp_texture_wrapper_->Initialize(
++        gfx::Size(1, 1),
++        base::BindRepeating(&MediaFoundationRendererClient::OnOutputRectChange,
++                            weak_factory_.GetWeakPtr()));
++    if (!success) {
++      REPORT_ERROR_REASON(kFailedToInitDCompTextureWrapper);
++      std::move(init_cb_).Run({PIPELINE_ERROR_INITIALIZATION_FAILED,
++                              "DComTextureWrapper init failed"});
++      return;
++    }
++
++    if (output_size_.IsEmpty()) {
++      dcomp_texture_wrapper_->UpdateTextureSize(gfx::Size(1, 1));
++    }
++  }
++
++  if (legacy_mse_input_) {
++    legacy_mse_attached_ = legacy_mse_input_->Attach(base::BindRepeating(
++        &MediaFoundationRendererClient::PumpLegacyMseOperations,
++        weak_factory_.GetWeakPtr()));
++    if (!legacy_mse_attached_) {
++      std::move(init_cb_).Run({PIPELINE_ERROR_INITIALIZATION_FAILED,
++                              "Legacy PlayReady fMP4 input unavailable"});
++      return;
++    }
++  }
++  std::move(init_cb_).Run(PIPELINE_OK);
++}
++
++void MediaFoundationRendererClient::PumpLegacyMseOperations() {
++  DCHECK(media_task_runner_->RunsTasksInCurrentSequence());
++  if (!legacy_mse_attached_ || legacy_mse_operation_pending_) {
+     return;
+   }
+ 
+-  // For playback with video, initialize `dcomp_texture_wrapper_` for direct
+-  // composition.
+-  bool success = dcomp_texture_wrapper_->Initialize(
+-      gfx::Size(1, 1),
+-      base::BindRepeating(&MediaFoundationRendererClient::OnOutputRectChange,
+-                          weak_factory_.GetWeakPtr()));
+-  if (!success) {
+-    REPORT_ERROR_REASON(kFailedToInitDCompTextureWrapper);
+-    std::move(init_cb_).Run({PIPELINE_ERROR_INITIALIZATION_FAILED,
+-                             "DComTextureWrapper init failed"});
++  auto next = legacy_mse_input_->TakeNext();
++  if (next.failed) {
++    OnError({PIPELINE_ERROR_COULD_NOT_RENDER,
++             "Legacy PlayReady fMP4 input was invalidated"});
++    return;
++  }
++  if (!next.operation) {
+     return;
+   }
+ 
+-  // Initialize DCOMP texture size to {1, 1} to signify to SwapChainPresenter
+-  // that the video output size is not yet known.
+-  if (output_size_.IsEmpty())
+-    dcomp_texture_wrapper_->UpdateTextureSize(gfx::Size(1, 1));
++  legacy_mse_operation_pending_ = true;
++  renderer_extension_->UpdateLegacyMediaSource(
++      std::visit(ToLegacyMseMojoOperation{}, std::move(*next.operation)),
++      base::BindOnce(&MediaFoundationRendererClient::OnLegacyMseOperationCompleted,
++                     weak_factory_.GetWeakPtr()));
++}
+ 
+-  std::move(init_cb_).Run(PIPELINE_OK);
++void MediaFoundationRendererClient::OnLegacyMseOperationCompleted(
++    int32_t hresult) {
++  DCHECK(media_task_runner_->RunsTasksInCurrentSequence());
++  if (!legacy_mse_attached_) {
++    return;
++  }
++  legacy_mse_operation_pending_ = false;
++  if (FAILED(hresult)) {
++    PipelineStatus status{PIPELINE_ERROR_COULD_NOT_RENDER,
++                          "Legacy PlayReady fMP4 operation failed"};
++    status.WithData("hresult", static_cast<uint32_t>(hresult));
++    OnError(status);
++    return;
++  }
++  PumpLegacyMseOperations();
++}
++
++void MediaFoundationRendererClient::DetachLegacyMseInput() {
++  if (legacy_mse_attached_) {
++    legacy_mse_attached_ = false;
++    legacy_mse_input_->Detach();
++  }
+ }
+ 
+ void MediaFoundationRendererClient::OnOutputRectChange(gfx::Rect output_rect) {
+diff --git a/media/mojo/clients/win/media_foundation_renderer_client.h b/media/mojo/clients/win/media_foundation_renderer_client.h
+--- a/media/mojo/clients/win/media_foundation_renderer_client.h
++++ b/media/mojo/clients/win/media_foundation_renderer_client.h
+@@ -96,6 +96,9 @@
+  private:
+   void OnConnectionError();
+   void OnRemoteRendererInitialized(PipelineStatus status);
++  void PumpLegacyMseOperations();
++  void OnLegacyMseOperationCompleted(int32_t hresult);
++  void DetachLegacyMseInput();
+   void OnOutputRectChange(gfx::Rect output_rect);
+   void OnSetOutputRectDone(const gfx::Size& output_size, bool success);
+   void InitializeDCOMPRenderingIfNeeded();
+@@ -132,6 +135,9 @@
+   PipelineStatusCallback init_cb_;
+   raw_ptr<CdmContext> cdm_context_ = nullptr;
+   CdmAttachedCB cdm_attached_cb_;
++  scoped_refptr<LegacyMseInput> legacy_mse_input_;
++  bool legacy_mse_attached_ = false;
++  bool legacy_mse_operation_pending_ = false;
+ 
+   mojo::PendingRemote<media::mojom::MediaFoundationRendererObserver>
+       pending_media_foundation_renderer_observer_;
+diff --git a/media/mojo/mojom/content_decryption_module.mojom b/media/mojo/mojom/content_decryption_module.mojom
+--- a/media/mojo/mojom/content_decryption_module.mojom
++++ b/media/mojo/mojom/content_decryption_module.mojom
+@@ -169,6 +169,10 @@
+   // Whether MediaFoundationRenderer is required by the CDM.
+   [EnableIf=is_win]
+   bool requires_media_foundation_renderer;
++
++  // Whether this CDM requires original fMP4 appends in the OS-owned source.
++  [EnableIf=is_win]
++  bool requires_native_media_foundation_source;
+ };
+ 
+ // Factory interface used for creating ContentDecryptionModule instances.
+diff --git a/media/mojo/services/mojo_cdm_service.cc b/media/mojo/services/mojo_cdm_service.cc
+--- a/media/mojo/services/mojo_cdm_service.cc
++++ b/media/mojo/services/mojo_cdm_service.cc
+@@ -183,6 +183,8 @@
+ #if BUILDFLAG(IS_WIN)
+     mojo_cdm_context->requires_media_foundation_renderer =
+         cdm_context->RequiresMediaFoundationRenderer();
++    mojo_cdm_context->requires_native_media_foundation_source =
++        cdm_context->RequiresNativeMediaFoundationSource();
+ #endif  // BUILDFLAG(IS_WIN)
+   }
+ 
+diff --git a/third_party/blink/renderer/platform/media/web_source_buffer_impl.cc b/third_party/blink/renderer/platform/media/web_source_buffer_impl.cc
+--- a/third_party/blink/renderer/platform/media/web_source_buffer_impl.cc
++++ b/third_party/blink/renderer/platform/media/web_source_buffer_impl.cc
+@@ -139,7 +139,11 @@
+ 
+ bool WebSourceBufferImpl::AppendToParseBuffer(
+     base::span<const unsigned char> data) {
+-  return demuxer_->AppendToParseBuffer(id_, data);
++  return demuxer_->AppendToParseBuffer(
++      id_, data,
++      media::LegacyMseInput::AppendSettings{
++          timestamp_offset_.InSecondsF(), append_window_start_.InSecondsF(),
++          append_window_end_.InSecondsF()});
+ }
+ 
+ media::StreamParser::ParseStatus WebSourceBufferImpl::RunSegmentParserLoop(
 diff --git a/media/base/cdm_context.cc b/media/base/cdm_context.cc
 --- a/media/base/cdm_context.cc
 +++ b/media/base/cdm_context.cc
@@ -10,7 +927,7 @@ diff --git a/media/base/cdm_context.cc b/media/base/cdm_context.cc
 +  return E_NOINTERFACE;
 +}
 +
-+bool CdmContext::HasLegacyMediaFoundationKeys() const {
++bool CdmContext::RequiresNativeMediaFoundationSource() const {
 +  return false;
 +}
  #endif
@@ -28,7 +945,7 @@ diff --git a/media/base/cdm_context.h b/media/base/cdm_context.h
  #endif
  
  #if BUILDFLAG(IS_CHROMEOS)
-@@ -106,6 +108,12 @@
+@@ -106,6 +108,13 @@
    // use in a Media Foundation rendering pipeline. Returns nullptr if the CDM is
    // in an invalid state or if MediaFoundationCdmProxy is not available.
    virtual scoped_refptr<MediaFoundationCdmProxy> GetMediaFoundationCdmProxy();
@@ -37,7 +954,8 @@ diff --git a/media/base/cdm_context.h b/media/base/cdm_context.h
 +  // Called on the CDM service sequence with a CdmContextRef held by the
 +  // renderer service. A CDM without legacy keys returns E_NOINTERFACE.
 +  virtual HRESULT BindLegacyMediaFoundationKeys(IMFMediaEngine* engine);
-+  virtual bool HasLegacyMediaFoundationKeys() const;
++  // Can be called through the renderer's proxy to select the source.
++  virtual bool RequiresNativeMediaFoundationSource() const;
  #endif
  
  #if BUILDFLAG(IS_ANDROID)
@@ -61,7 +979,7 @@ diff --git a/media/cdm/win/media_foundation_cdm.cc b/media/cdm/win/media_foundat
 +  return eme->SetMediaKeys(legacy_keys_.Get());
 +}
 +
-+bool MediaFoundationCdm::HasLegacyMediaFoundationKeys() const {
++bool MediaFoundationCdm::RequiresNativeMediaFoundationSource() const {
 +  return legacy_keys_.Get() != nullptr;
 +}
 +
@@ -76,7 +994,7 @@ diff --git a/media/cdm/win/media_foundation_cdm.h b/media/cdm/win/media_foundati
    bool RequiresMediaFoundationRenderer() override;
    scoped_refptr<MediaFoundationCdmProxy> GetMediaFoundationCdmProxy() override;
 +  HRESULT BindLegacyMediaFoundationKeys(IMFMediaEngine* engine) override;
-+  bool HasLegacyMediaFoundationKeys() const override;
++  bool RequiresNativeMediaFoundationSource() const override;
  
   private:
    ~MediaFoundationCdm() override;
@@ -752,7 +1670,7 @@ diff --git a/media/renderers/win/media_foundation_renderer.cc b/media/renderers/
    // error aggregation. See `CdmDocumentServiceImpl::OnCdmEvent()`.
 -  if (cdm_context_) {
 +  const bool use_native_mse =
-+      cdm_context_ && cdm_context_->HasLegacyMediaFoundationKeys();
++      cdm_context_ && cdm_context_->RequiresNativeMediaFoundationSource();
 +  if (cdm_context_ && !use_native_mse) {
      cdm_proxy_ = cdm_context_->GetMediaFoundationCdmProxy();
      if (!cdm_proxy_) {
@@ -781,7 +1699,7 @@ diff --git a/media/renderers/win/media_foundation_renderer.cc b/media/renderers/
      return;
    }
  
-+  if (mf_media_engine_ && cdm_context->HasLegacyMediaFoundationKeys()) {
++  if (mf_media_engine_ && cdm_context->RequiresNativeMediaFoundationSource()) {
 +    // Legacy PlayReady requires the OS source and must be selected before the
 +    // Media Engine is initialized.
 +    std::move(cdm_attached_cb).Run(false);

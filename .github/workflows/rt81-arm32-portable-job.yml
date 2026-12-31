@@ -119,11 +119,19 @@ jobs:
           $ErrorActionPreference = 'Stop'
           Set-Location -LiteralPath $env:CHROMIUM_SRC
           $ninja = Join-Path $env:CHROMIUM_SRC 'third_party/ninja/ninja.exe'
+          $objectNames = @(
+            'cdm_context', 'media_foundation_cdm',
+            'legacy_mse_input', 'media_resource', 'chunk_demuxer',
+            'web_source_buffer_impl', 'mojo_cdm', 'mojo_cdm_service',
+            'media_foundation_native_mse', 'media_foundation_renderer',
+            'media_foundation_renderer_client', 'media_foundation_renderer_wrapper'
+          )
+          $pattern = '^(obj/[^:]+/(?:' + ($objectNames -join '|') + ')\.obj):'
           $objects = & $ninja -C $env:CHROMIUM_OUT -t targets all |
-            Select-String -Pattern '^(obj/[^:]+/(?:media_foundation_native_mse|media_foundation_cdm|cdm_context|media_foundation_renderer|media_foundation_renderer_wrapper)\.obj):' |
+            Select-String -Pattern $pattern |
             ForEach-Object { $_.Matches[0].Groups[1].Value }
-          if ($LASTEXITCODE -ne 0 -or $objects.Count -ne 5) {
-            throw "Expected five native Media Foundation object targets, found $($objects -join ', ')"
+          if ($LASTEXITCODE -ne 0 -or $objects.Count -ne $objectNames.Count) {
+            throw "Expected $($objectNames.Count) native Media Foundation objects, found $($objects -join ', ')"
           }
           & autoninja -C $env:CHROMIUM_OUT @objects
           if ($LASTEXITCODE -ne 0) { throw 'Native Media Foundation object compilation failed' }
