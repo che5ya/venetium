@@ -120,10 +120,10 @@ jobs:
           Set-Location -LiteralPath $env:CHROMIUM_SRC
           $ninja = Join-Path $env:CHROMIUM_SRC 'third_party/ninja/ninja.exe'
           $objects = & $ninja -C $env:CHROMIUM_OUT -t targets all |
-            Select-String -Pattern '^(obj/[^:]+/(?:media_foundation_native_mse|media_foundation_cdm|cdm_context)\.obj):' |
+            Select-String -Pattern '^(obj/[^:]+/(?:media_foundation_native_mse|media_foundation_cdm|cdm_context|media_foundation_renderer|media_foundation_renderer_wrapper)\.obj):' |
             ForEach-Object { $_.Matches[0].Groups[1].Value }
-          if ($LASTEXITCODE -ne 0 -or $objects.Count -ne 3) {
-            throw "Expected three native Media Foundation object targets, found $($objects -join ', ')"
+          if ($LASTEXITCODE -ne 0 -or $objects.Count -ne 5) {
+            throw "Expected five native Media Foundation object targets, found $($objects -join ', ')"
           }
           & autoninja -C $env:CHROMIUM_OUT @objects
           if ($LASTEXITCODE -ne 0) { throw 'Native Media Foundation object compilation failed' }

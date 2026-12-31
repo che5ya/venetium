@@ -1,13 +1,17 @@
 diff --git a/media/base/cdm_context.cc b/media/base/cdm_context.cc
 --- a/media/base/cdm_context.cc
 +++ b/media/base/cdm_context.cc
-@@ -39,6 +39,10 @@
+@@ -39,6 +39,14 @@
  CdmContext::GetMediaFoundationCdmProxy() {
    return nullptr;
  }
 +
 +HRESULT CdmContext::BindLegacyMediaFoundationKeys(IMFMediaEngine* engine) {
 +  return E_NOINTERFACE;
++}
++
++bool CdmContext::HasLegacyMediaFoundationKeys() const {
++  return false;
 +}
  #endif
  
@@ -24,7 +28,7 @@ diff --git a/media/base/cdm_context.h b/media/base/cdm_context.h
  #endif
  
  #if BUILDFLAG(IS_CHROMEOS)
-@@ -106,6 +108,11 @@
+@@ -106,6 +108,12 @@
    // use in a Media Foundation rendering pipeline. Returns nullptr if the CDM is
    // in an invalid state or if MediaFoundationCdmProxy is not available.
    virtual scoped_refptr<MediaFoundationCdmProxy> GetMediaFoundationCdmProxy();
@@ -33,13 +37,14 @@ diff --git a/media/base/cdm_context.h b/media/base/cdm_context.h
 +  // Called on the CDM service sequence with a CdmContextRef held by the
 +  // renderer service. A CDM without legacy keys returns E_NOINTERFACE.
 +  virtual HRESULT BindLegacyMediaFoundationKeys(IMFMediaEngine* engine);
++  virtual bool HasLegacyMediaFoundationKeys() const;
  #endif
  
  #if BUILDFLAG(IS_ANDROID)
 diff --git a/media/cdm/win/media_foundation_cdm.cc b/media/cdm/win/media_foundation_cdm.cc
 --- a/media/cdm/win/media_foundation_cdm.cc
 +++ b/media/cdm/win/media_foundation_cdm.cc
-@@ -801,6 +801,19 @@
+@@ -801,6 +801,23 @@
    return cdm_proxy_;
  }
  
@@ -56,20 +61,209 @@ diff --git a/media/cdm/win/media_foundation_cdm.cc b/media/cdm/win/media_foundat
 +  return eme->SetMediaKeys(legacy_keys_.Get());
 +}
 +
++bool MediaFoundationCdm::HasLegacyMediaFoundationKeys() const {
++  return legacy_keys_.Get() != nullptr;
++}
++
  bool MediaFoundationCdm::OnSessionId(
      int session_token,
      std::unique_ptr<NewSessionCdmPromise> promise,
 diff --git a/media/cdm/win/media_foundation_cdm.h b/media/cdm/win/media_foundation_cdm.h
 --- a/media/cdm/win/media_foundation_cdm.h
 +++ b/media/cdm/win/media_foundation_cdm.h
-@@ -125,6 +125,7 @@
+@@ -125,6 +125,8 @@
    // CdmContext implementation.
    bool RequiresMediaFoundationRenderer() override;
    scoped_refptr<MediaFoundationCdmProxy> GetMediaFoundationCdmProxy() override;
 +  HRESULT BindLegacyMediaFoundationKeys(IMFMediaEngine* engine) override;
++  bool HasLegacyMediaFoundationKeys() const override;
  
   private:
    ~MediaFoundationCdm() override;
+diff --git a/media/mojo/mojom/renderer_extensions.mojom b/media/mojo/mojom/renderer_extensions.mojom
+--- a/media/mojo/mojom/renderer_extensions.mojom
++++ b/media/mojo/mojom/renderer_extensions.mojom
+@@ -5,6 +5,7 @@
+ module media.mojom;
+ 
+ import "media/mojo/mojom/media_types.mojom";
++import "mojo/public/mojom/base/big_buffer.mojom";
+ import "mojo/public/mojom/base/time.mojom";
+ import "mojo/public/mojom/base/unguessable_token.mojom";
+ import "ui/gfx/geometry/mojom/geometry.mojom";
+@@ -37,6 +38,47 @@
+ };
+ 
+ [EnableIf=is_win]
++struct LegacyMseSourceBuffer {
++  uint32 id;
++  string mime_type;
++};
++
++[EnableIf=is_win]
++struct LegacyMseAppend {
++  uint32 id;
++  double timestamp_offset;
++  double window_start;
++  double window_end;
++  bool sequence_mode;
++  mojo_base.mojom.BigBuffer data;
++};
++
++[EnableIf=is_win]
++struct LegacyMseRemove {
++  uint32 id;
++  double start;
++  double end;
++};
++
++[EnableIf=is_win]
++enum LegacyMseEndOfStream {
++  kSuccess,
++  kNetworkError,
++  kDecodeError,
++};
++
++[EnableIf=is_win]
++union LegacyMseOperation {
++  LegacyMseSourceBuffer add_buffer;
++  uint32 remove_buffer;
++  uint32 abort_buffer;
++  LegacyMseAppend append;
++  LegacyMseRemove remove;
++  double duration;
++  LegacyMseEndOfStream end_of_stream;
++};
++
++[EnableIf=is_win]
+ // Extension of the mojo::Renderer communication layer for MediaFoundation-based
+ // Renderer.
+ // This allows the MediaFoundationRendererClient in the render process to call
+@@ -61,6 +103,12 @@
+   // output area.). In case of failure, caller should not use the `rect` for
+   // further operations.
+   SetOutputRect(gfx.mojom.Rect rect) => (bool success);
++
++  // Sends ordered fragmented MP4 source operations to the native Media
++  // Foundation source. This receiver is usable only after initialization of
++  // the renderer with a valid legacy CDM from this frame's service. Wait for
++  // the HRESULT response before sending the next append or remove operation.
++  UpdateLegacyMediaSource(LegacyMseOperation operation) => (int32 hresult);
+ };
+ 
+ // This interface is used by the browser to determine if there are any renderers
+diff --git a/media/mojo/services/media_foundation_renderer_wrapper.cc b/media/mojo/services/media_foundation_renderer_wrapper.cc
+--- a/media/mojo/services/media_foundation_renderer_wrapper.cc
++++ b/media/mojo/services/media_foundation_renderer_wrapper.cc
+@@ -4,13 +4,17 @@
+ 
+ #include "media/mojo/services/media_foundation_renderer_wrapper.h"
+ 
++#include <mferror.h>
++
+ #include "base/functional/callback_helpers.h"
++#include "base/strings/utf_string_conversions.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "media/base/media_switches.h"
+ #include "media/base/win/mf_helpers.h"
+ #include "media/mojo/mojom/renderer_extensions.mojom.h"
+ #include "media/mojo/services/media_foundation_gpu_info_monitor.h"
+ #include "media/mojo/services/mojo_media_log.h"
++#include "media/renderers/win/media_foundation_native_mse.h"
+ #include "mojo/public/cpp/bindings/callback_helpers.h"
+ #include "mojo/public/cpp/system/platform_handle.h"
+ #include "ui/gfx/gpu_memory_buffer_handle.h"
+@@ -158,6 +162,76 @@
+   renderer_->SetOutputRect(output_rect, std::move(callback));
+ }
+ 
++void MediaFoundationRendererWrapper::UpdateLegacyMediaSource(
++    mojom::LegacyMseOperationPtr operation,
++    UpdateLegacyMediaSourceCallback callback) {
++  MediaFoundationNativeMse* source = renderer_->GetNativeMse();
++  if (!source) {
++    std::move(callback).Run(MF_E_INVALIDREQUEST);
++    return;
++  }
++
++  auto responses = base::SplitOnceCallback(base::BindOnce(
++      [](UpdateLegacyMediaSourceCallback cb, HRESULT hr) {
++        std::move(cb).Run(hr);
++      },
++      std::move(callback)));
++  HRESULT hr = E_INVALIDARG;
++  switch (operation->which()) {
++    case mojom::LegacyMseOperation::Tag::kAddBuffer: {
++      const auto& buffer = *operation->get_add_buffer();
++      if (buffer.mime_type.size() <= 512) {
++        hr = source->AddBuffer(buffer.id, base::UTF8ToWide(buffer.mime_type));
++      }
++      break;
++    }
++    case mojom::LegacyMseOperation::Tag::kRemoveBuffer:
++      hr = source->RemoveBuffer(operation->get_remove_buffer());
++      break;
++    case mojom::LegacyMseOperation::Tag::kAbortBuffer:
++      hr = source->AbortBuffer(operation->get_abort_buffer());
++      break;
++    case mojom::LegacyMseOperation::Tag::kAppend: {
++      const auto& append = *operation->get_append();
++      hr = source->Append(
++          append.id,
++          {append.timestamp_offset, append.window_start, append.window_end,
++           append.sequence_mode},
++          base::span<const uint8_t>(append.data), std::move(responses.first));
++      if (SUCCEEDED(hr)) {
++        return;
++      }
++      break;
++    }
++    case mojom::LegacyMseOperation::Tag::kRemove: {
++      const auto& remove = *operation->get_remove();
++      hr = source->Remove(remove.id, remove.start, remove.end,
++                          std::move(responses.first));
++      if (SUCCEEDED(hr)) {
++        return;
++      }
++      break;
++    }
++    case mojom::LegacyMseOperation::Tag::kDuration:
++      hr = source->SetDuration(operation->get_duration());
++      break;
++    case mojom::LegacyMseOperation::Tag::kEndOfStream:
++      switch (operation->get_end_of_stream()) {
++        case mojom::LegacyMseEndOfStream::kSuccess:
++          hr = source->EndOfStream(MF_MSE_ERROR_NOERROR);
++          break;
++        case mojom::LegacyMseEndOfStream::kNetworkError:
++          hr = source->EndOfStream(MF_MSE_ERROR_NETWORK);
++          break;
++        case mojom::LegacyMseEndOfStream::kDecodeError:
++          hr = source->EndOfStream(MF_MSE_ERROR_DECODE);
++          break;
++      }
++      break;
++  }
++  std::move(responses.second).Run(hr);
++}
++
+ void MediaFoundationRendererWrapper::OnMuteStateChange(bool muted) {
+   DVLOG_FUNC(2) << ": muted=" << muted;
+ 
+diff --git a/media/mojo/services/media_foundation_renderer_wrapper.h b/media/mojo/services/media_foundation_renderer_wrapper.h
+--- a/media/mojo/services/media_foundation_renderer_wrapper.h
++++ b/media/mojo/services/media_foundation_renderer_wrapper.h
+@@ -64,6 +64,10 @@
+   void SetOutputRect(const gfx::Rect& output_rect,
+                      SetOutputRectCallback callback) override;
+ 
++  void UpdateLegacyMediaSource(
++      mojom::LegacyMseOperationPtr operation,
++      UpdateLegacyMediaSourceCallback callback) override;
++
+   // mojom::MuteStateObserver implementation.
+   void OnMuteStateChange(bool muted) override;
+ 
 diff --git a/media/renderers/BUILD.gn b/media/renderers/BUILD.gn
 --- a/media/renderers/BUILD.gn
 +++ b/media/renderers/BUILD.gn
@@ -86,7 +280,7 @@ diff --git a/media/renderers/win/media_foundation_native_mse.cc b/media/renderer
 new file mode 100644
 --- /dev/null
 +++ b/media/renderers/win/media_foundation_native_mse.cc
-@@ -0,0 +1,294 @@
+@@ -0,0 +1,312 @@
 +// Copyright 2026 The Chromium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -102,6 +296,7 @@ new file mode 100644
 +
 +#include "base/functional/bind.h"
 +#include "base/task/bind_post_task.h"
++#include "base/time/time.h"
 +#include "base/win/scoped_bstr.h"
 +#include "media/base/cdm_context.h"
 +#include "media/base/win/mf_helpers.h"
@@ -119,6 +314,7 @@ new file mode 100644
 +
 +constexpr size_t kMaxSourceBuffers = 8;
 +constexpr size_t kMaxAppendBytes = 16 * 1024 * 1024;
++constexpr auto kUpdateTimeout = base::Seconds(30);
 +
 +class SourceNotify final
 +    : public RuntimeClass<RuntimeClassFlags<ClassicCom>,
@@ -303,6 +499,9 @@ new file mode 100644
 +
 +HRESULT MediaFoundationNativeMse::SetDuration(double seconds) {
 +  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  if (!(seconds >= 0)) {
++    return E_INVALIDARG;
++  }
 +  return source_ && !update_cb_ ? source_->SetDuration(seconds)
 +                                : MF_E_INVALIDREQUEST;
 +}
@@ -315,7 +514,7 @@ new file mode 100644
 +
 +HRESULT MediaFoundationNativeMse::Append(uint32_t id,
 +                                         const AppendSettings& settings,
-+                                         std::vector<uint8_t> bytes,
++                                         base::span<const uint8_t> bytes,
 +                                         OperationCB update_cb) {
 +  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
 +  IMFSourceBuffer* buffer = FindBuffer(id);
@@ -329,7 +528,7 @@ new file mode 100644
 +    return HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_QUOTA);
 +  }
 +  RETURN_IF_FAILED(ApplyAppendSettings(buffer, settings));
-+  pending_bytes_ = std::move(bytes);
++  pending_bytes_.assign(bytes.begin(), bytes.end());
 +  const HRESULT hr = buffer->Append(pending_bytes_.data(),
 +                                    static_cast<DWORD>(pending_bytes_.size()));
 +  if (FAILED(hr)) {
@@ -338,6 +537,8 @@ new file mode 100644
 +  }
 +  updating_id_ = id;
 +  update_cb_ = std::move(update_cb);
++  update_timer_.Start(FROM_HERE, kUpdateTimeout, this,
++                      &MediaFoundationNativeMse::OnUpdateTimeout);
 +  return S_OK;
 +}
 +
@@ -357,6 +558,8 @@ new file mode 100644
 +  RETURN_IF_FAILED(buffer->Remove(start, end));
 +  updating_id_ = id;
 +  update_cb_ = std::move(update_cb);
++  update_timer_.Start(FROM_HERE, kUpdateTimeout, this,
++                      &MediaFoundationNativeMse::OnUpdateTimeout);
 +  return S_OK;
 +}
 +
@@ -375,9 +578,18 @@ new file mode 100644
 +void MediaFoundationNativeMse::OnUpdateEnd(uint32_t id, HRESULT status) {
 +  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
 +  if (update_cb_ && updating_id_ == id) {
++    update_timer_.Stop();
 +    pending_bytes_.clear();
 +    std::move(update_cb_).Run(status);
 +  }
++}
++
++void MediaFoundationNativeMse::OnUpdateTimeout() {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  has_timed_out_ = true;
++  // Keep the append data until the engine is shut down. The OS may still
++  // reference its bytes if OnUpdateEnd did not run.
++  std::move(update_cb_).Run(HRESULT_FROM_WIN32(ERROR_TIMEOUT));
 +}
 +
 +}  // namespace media
@@ -385,7 +597,7 @@ diff --git a/media/renderers/win/media_foundation_native_mse.h b/media/renderers
 new file mode 100644
 --- /dev/null
 +++ b/media/renderers/win/media_foundation_native_mse.h
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,90 @@
 +// Copyright 2026 The Chromium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -401,9 +613,11 @@ new file mode 100644
 +#include <string_view>
 +#include <vector>
 +
++#include "base/containers/span.h"
 +#include "base/functional/callback.h"
 +#include "base/memory/weak_ptr.h"
 +#include "base/sequence_checker.h"
++#include "base/timer/timer.h"
 +
 +namespace media {
 +
@@ -435,6 +649,8 @@ new file mode 100644
 +                     CdmContext& cdm_context,
 +                     base::OnceClosure opened_cb);
 +
++  bool has_timed_out() const { return has_timed_out_; }
++
 +  HRESULT AddBuffer(uint32_t id, std::wstring_view mime);
 +  HRESULT RemoveBuffer(uint32_t id);
 +  HRESULT AbortBuffer(uint32_t id);
@@ -446,7 +662,7 @@ new file mode 100644
 +  // HRESULT directly. The owner must close the receiver at engine shutdown.
 +  HRESULT Append(uint32_t id,
 +                 const AppendSettings& settings,
-+                 std::vector<uint8_t> bytes,
++                 base::span<const uint8_t> bytes,
 +                 OperationCB update_cb);
 +  HRESULT Remove(uint32_t id, double start, double end, OperationCB update_cb);
 +
@@ -454,6 +670,7 @@ new file mode 100644
 +  IMFSourceBuffer* FindBuffer(uint32_t id) const;
 +  void OnSourceOpen();
 +  void OnUpdateEnd(uint32_t id, HRESULT status);
++  void OnUpdateTimeout();
 +
 +  Microsoft::WRL::ComPtr<IMFMediaSourceExtension> source_;
 +  std::map<uint32_t, Microsoft::WRL::ComPtr<IMFSourceBuffer>> buffers_;
@@ -461,6 +678,8 @@ new file mode 100644
 +  std::vector<uint8_t> pending_bytes_;
 +  OperationCB update_cb_;
 +  uint32_t updating_id_ = 0;
++  bool has_timed_out_ = false;
++  base::OneShotTimer update_timer_;
 +
 +  SEQUENCE_CHECKER(sequence_checker_);
 +  base::WeakPtrFactory<MediaFoundationNativeMse> weak_factory_{this};
@@ -469,3 +688,165 @@ new file mode 100644
 +}  // namespace media
 +
 +#endif  // MEDIA_RENDERERS_WIN_MEDIA_FOUNDATION_NATIVE_MSE_H_
+diff --git a/media/renderers/win/media_foundation_renderer.cc b/media/renderers/win/media_foundation_renderer.cc
+--- a/media/renderers/win/media_foundation_renderer.cc
++++ b/media/renderers/win/media_foundation_renderer.cc
+@@ -41,6 +41,7 @@
+ #include "media/base/win/hresults.h"
+ #include "media/base/win/mf_helpers.h"
+ #include "media/base/win/mf_initializer.h"
++#include "media/renderers/win/media_foundation_native_mse.h"
+ 
+ namespace media {
+ 
+@@ -626,6 +627,7 @@
+     mf_media_engine_->Shutdown();
+   }
+ 
++  native_mse_.reset();
+   if (mf_source_) {
+     mf_source_->DetachResource();
+   }
+@@ -661,9 +663,38 @@
+   }
+ 
+   SetVolume(volume_);
++  if (native_mse_) {
++    native_mse_init_cb_ = std::move(init_cb);
++    native_mse_open_timer_.Start(
++        FROM_HERE, base::Seconds(15), this,
++        &MediaFoundationRenderer::OnNativeMseOpenTimeout);
++    return;
++  }
+   std::move(init_cb).Run(PIPELINE_OK);
+ }
+ 
++MediaFoundationNativeMse* MediaFoundationRenderer::GetNativeMse() {
++  DCHECK(task_runner_->RunsTasksInCurrentSequence());
++  if (!native_mse_ || native_mse_init_cb_ || had_error_ ||
++      native_mse_->has_timed_out()) {
++    return nullptr;
++  }
++  return native_mse_.get();
++}
++
++void MediaFoundationRenderer::OnNativeMseOpen() {
++  native_mse_open_timer_.Stop();
++  if (native_mse_init_cb_) {
++    std::move(native_mse_init_cb_).Run(PIPELINE_OK);
++  }
++}
++
++void MediaFoundationRenderer::OnNativeMseOpenTimeout() {
++  OnError(PIPELINE_ERROR_INITIALIZATION_FAILED,
++          ErrorReason::kFailedToSetSourceOnMediaEngine,
++          HRESULT_FROM_WIN32(ERROR_TIMEOUT), std::move(native_mse_init_cb_));
++}
++
+ HRESULT MediaFoundationRenderer::CreateMediaEngine(
+     MediaResource* media_resource) {
+   DVLOG_FUNC(1);
+@@ -673,7 +704,9 @@
+ 
+   // Set `cdm_proxy_` early on so errors can be reported via the CDM for better
+   // error aggregation. See `CdmDocumentServiceImpl::OnCdmEvent()`.
+-  if (cdm_context_) {
++  const bool use_native_mse =
++      cdm_context_ && cdm_context_->HasLegacyMediaFoundationKeys();
++  if (cdm_context_ && !use_native_mse) {
+     cdm_proxy_ = cdm_context_->GetMediaFoundationCdmProxy();
+     if (!cdm_proxy_) {
+       DLOG(ERROR) << __func__ << ": CDM does not support MF CDM interface";
+@@ -768,6 +801,19 @@
+   // the topology is loading.
+   RETURN_IF_FAILED(mf_media_engine_->SetDefaultPlaybackRate(0.0));
+ 
++  if (use_native_mse) {
++    if (video_decoder_config) {
++      RETURN_IF_FAILED(SetDCompModeInternal());
++    }
++    auto native_mse = std::make_unique<MediaFoundationNativeMse>();
++    RETURN_IF_FAILED(native_mse->Initialize(
++        class_factory.Get(), mf_media_engine_.Get(),
++        mf_media_engine_extension_.Get(), *cdm_context_,
++        base::BindOnce(&MediaFoundationRenderer::OnNativeMseOpen, weak_this)));
++    native_mse_ = std::move(native_mse);
++    return S_OK;
++  }
++
+   RETURN_IF_FAILED(MakeAndInitialize<MediaFoundationSourceWrapper>(
+       &mf_source_, media_resource, media_log_.get(), task_runner_));
+ 
+@@ -1019,6 +1065,12 @@
+     return;
+   }
+ 
++  if (mf_media_engine_ && cdm_context->HasLegacyMediaFoundationKeys()) {
++    // Legacy PlayReady requires the OS source and must be selected before the
++    // Media Engine is initialized.
++    std::move(cdm_attached_cb).Run(false);
++    return;
++  }
+   cdm_context_ = cdm_context;
+ 
+   if (waiting_for_mf_cdm_) {
+@@ -1079,7 +1131,9 @@
+   DVLOG_IF(1, FAILED(hr)) << "Failed to pause playback on flush: "
+                           << PrintHr(hr);
+ 
+-  mf_source_->FlushStreams();
++  if (mf_source_) {
++    mf_source_->FlushStreams();
++  }
+   std::move(flush_cb).Run();
+ }
+ 
+@@ -1538,7 +1592,9 @@
+                    dxgi_device_manager_.Get(), virtual_video_window_);
+ 
+   StopSendingStatistics(StopSendingStatisticsReason::kPlaybackError);
+-  OnError(status, ErrorReason::kOnPlaybackError, hr);
++  native_mse_open_timer_.Stop();
++  OnError(status, ErrorReason::kOnPlaybackError, hr,
++          std::move(native_mse_init_cb_));
+ }
+ 
+ void MediaFoundationRenderer::OnPlaybackEnded() {
+diff --git a/media/renderers/win/media_foundation_renderer.h b/media/renderers/win/media_foundation_renderer.h
+--- a/media/renderers/win/media_foundation_renderer.h
++++ b/media/renderers/win/media_foundation_renderer.h
+@@ -37,6 +37,7 @@
+ 
+ namespace media {
+ 
++class MediaFoundationNativeMse;
+ class MediaLog;
+ 
+ // MediaFoundationRenderer bridges the Renderer and Windows MFMediaEngine
+@@ -123,6 +124,7 @@
+   void SetGpuProcessAdapterLuid(LUID gpu_process_adapter_luid);
+   void SetTargetWindowRect(const gfx::Rect& target_window_rect);
+ 
++  MediaFoundationNativeMse* GetNativeMse();
+   MediaEngineNotifyImpl* GetMediaEngineNotifyForTesting() const;
+ 
+  private:
+@@ -135,6 +137,8 @@
+   };
+ 
+   HRESULT CreateMediaEngine(MediaResource* media_resource);
++  void OnNativeMseOpen();
++  void OnNativeMseOpenTimeout();
+   HRESULT InitializeDXGIDeviceManager();
+   HRESULT InitializeVirtualVideoWindow();
+ 
+@@ -212,6 +216,9 @@
+   Microsoft::WRL::ComPtr<MediaEngineNotifyImpl> mf_media_engine_notify_;
+   Microsoft::WRL::ComPtr<MediaEngineExtension> mf_media_engine_extension_;
+   Microsoft::WRL::ComPtr<MediaFoundationSourceWrapper> mf_source_;
++  std::unique_ptr<MediaFoundationNativeMse> native_mse_;
++  PipelineStatusCallback native_mse_init_cb_;
++  base::OneShotTimer native_mse_open_timer_;
+ 
+   // This enables MFMediaEngine to use hardware acceleration for video decoding
+   // and video processing.
