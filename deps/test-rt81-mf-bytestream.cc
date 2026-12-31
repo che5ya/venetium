@@ -1241,7 +1241,7 @@ int wmain(int argc, wchar_t** argv) {
       const auto handle = std::wcstoull(argv[4], &end, 10);
       const HWND window = reinterpret_cast<HWND>(static_cast<UINT_PTR>(handle));
       DWORD owning_process = 0;
-      if (!end || *end || handle > std::numeric_limits<UINT_PTR>::max() ||
+      if (!end || *end || !std::in_range<UINT_PTR>(handle) ||
           !GetWindowThreadProcessId(window, &owning_process) ||
           owning_process == GetCurrentProcessId()) {
         hr = E_INVALIDARG;

@@ -24,7 +24,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Load MP4 metadata while delaying reads beyond the first bytes
+      - name: Compile the Media Foundation probe
+        id: compile
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -33,15 +34,22 @@ jobs:
           if (-not $vs) { throw 'Visual Studio was not found' }
           $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
           $source = Join-Path $env:GITHUB_WORKSPACE 'deps\test-rt81-mf-bytestream.cc'
-          $fixture = Join-Path $env:GITHUB_WORKSPACE 'deps\rt81-test.mp4'
           Set-Location -LiteralPath $env:RUNNER_TEMP
           $commands = 'call "{0}" 10.0.26100.0 && cl /nologo /std:c++20 /W4 /WX /EHsc "{1}" /Fe:rt81-mf-bytestream.exe /link mfplat.lib mf.lib mfreadwrite.lib mfuuid.lib ole32.lib oleaut32.lib shlwapi.lib user32.lib' -f $vcvars, $source
           & cmd.exe /d /c $commands
           if ($LASTEXITCODE -ne 0) { throw "Probe build failed with exit $LASTEXITCODE" }
+
+      - name: Load MP4 metadata while delaying reads beyond the first bytes
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          Set-Location -LiteralPath $env:RUNNER_TEMP
+          $fixture = Join-Path $env:GITHUB_WORKSPACE 'deps/rt81-test.mp4'
           & ./rt81-mf-bytestream.exe $fixture
           if ($LASTEXITCODE -ne 0) { throw "Memory byte stream check failed with exit $LASTEXITCODE" }
 
       - name: Check native aggregation of separate fragmented audio and video MP4s
+        if: ${ !cancelled() && steps.compile.outcome == 'success' }
         shell: pwsh
         run: |
           Set-Location -LiteralPath $env:RUNNER_TEMP
@@ -51,6 +59,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Native aggregate check failed with exit $LASTEXITCODE" }
 
       - name: Check that aggregation requires a protected environment for generated encrypted video
+        if: ${ !cancelled() && steps.compile.outcome == 'success' }
         shell: pwsh
         run: |
           Set-Location -LiteralPath $env:RUNNER_TEMP
@@ -60,6 +69,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Protected environment check failed with exit $LASTEXITCODE" }
 
       - name: Load fragmented MP4 while the final byte length is unknown
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
         shell: pwsh
         run: |
           Set-Location -LiteralPath $env:RUNNER_TEMP
@@ -68,7 +78,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Unknown byte length check failed with exit $LASTEXITCODE" }
 
       - name: Load fragmented MP4 while the reported byte length grows
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
         shell: pwsh
         run: |
           Set-Location -LiteralPath $env:RUNNER_TEMP
@@ -77,7 +87,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Growing byte length check failed with exit $LASTEXITCODE" }
 
       - name: Read the delayed fragments from a fixed-length stream
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
         shell: pwsh
         run: |
           Set-Location -LiteralPath $env:RUNNER_TEMP
@@ -86,7 +96,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Fixed-length fragments check failed with exit $LASTEXITCODE" }
 
       - name: Read the first fragment before appending the remaining fragments
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
         shell: pwsh
         run: |
           Set-Location -LiteralPath $env:RUNNER_TEMP
@@ -95,7 +105,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Fragment append check failed with exit $LASTEXITCODE" }
 
       - name: Append fragments through a native byte stream with write sharing
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
         shell: pwsh
         run: |
           Set-Location -LiteralPath $env:RUNNER_TEMP
@@ -104,7 +114,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Write-sharing byte stream check failed with exit $LASTEXITCODE" }
 
       - name: Open a native Media Source Extension on the Media Engine
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
         shell: pwsh
         run: |
           Set-Location -LiteralPath $env:RUNNER_TEMP
@@ -112,7 +122,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Native MSE attachment check failed with exit $LASTEXITCODE" }
 
       - name: Append H.264 fragments and a separate AAC track to native MSE
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
         shell: pwsh
         run: |
           Set-Location -LiteralPath $env:RUNNER_TEMP
@@ -122,7 +132,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Native MSE append check failed with exit $LASTEXITCODE" }
 
       - name: Append synthetic CENC fragments to the native protected media engine
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
         shell: pwsh
         run: |
           Set-Location -LiteralPath $env:RUNNER_TEMP
@@ -132,7 +142,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Native CENC MSE check failed with exit $LASTEXITCODE" }
 
       - name: Play native MSE using the OS child playback window
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
         shell: pwsh
         run: |
           Set-Location -LiteralPath $env:RUNNER_TEMP
