@@ -22,6 +22,8 @@
 #include <utility>
 #include <vector>
 
+#undef GetCurrentTime
+
 using Microsoft::WRL::ClassicCom;
 using Microsoft::WRL::ComPtr;
 using Microsoft::WRL::FtmBase;
@@ -526,16 +528,26 @@ HRESULT CreateMediaEngine(IMFMediaEngineClassFactory* factory,
                           EngineNotify* notify,
                           IMFMediaEngineExtension* extension,
                           IMFMediaEngine** engine,
-                          IMFMediaEngineNeedKeyNotify* need_key = nullptr) {
+                          IMFMediaEngineNeedKeyNotify* need_key = nullptr,
+                          HWND playback_window = nullptr) {
   ComPtr<IMFAttributes> attributes;
-  HRESULT hr = MFCreateAttributes(&attributes, 4);
+  HRESULT hr = MFCreateAttributes(&attributes, 6);
   if (FAILED(hr))
     return hr;
   hr = attributes->SetUnknown(MF_MEDIA_ENGINE_CALLBACK, notify);
   if (FAILED(hr))
     return hr;
-  hr = attributes->SetUINT32(MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT,
-                             DXGI_FORMAT_B8G8R8A8_UNORM);
+  if (playback_window) {
+    hr = attributes->SetUINT64(MF_MEDIA_ENGINE_PLAYBACK_HWND,
+                               reinterpret_cast<UINT_PTR>(playback_window));
+    if (FAILED(hr))
+      return hr;
+    hr = attributes->SetUINT64(MF_MEDIA_ENGINE_OPM_HWND,
+                               reinterpret_cast<UINT_PTR>(playback_window));
+  } else {
+    hr = attributes->SetUINT32(MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT,
+                               DXGI_FORMAT_B8G8R8A8_UNORM);
+  }
   if (FAILED(hr))
     return hr;
   hr = attributes->SetUINT32(MF_MEDIA_ENGINE_CONTENT_PROTECTION_FLAGS,
@@ -750,9 +762,48 @@ HRESULT AppendNativeMseTracks(IMFMediaSourceExtension* mse,
   return mse->SetEndOfStream(MF_MSE_ERROR_NOERROR);
 }
 
+HRESULT VerifyWindowedPlayback(IMFMediaEngine* engine,
+                               const EngineNotify& notify) {
+  ComPtr<IMFMediaEngineEx> engine_ex;
+  HRESULT hr = engine->QueryInterface(IID_PPV_ARGS(&engine_ex));
+  if (FAILED(hr))
+    return hr;
+  hr = CheckResult("Start operating system windowed playback", engine->Play());
+  if (FAILED(hr))
+    return hr;
+
+  const ULONGLONG deadline = GetTickCount64() + 8000;
+  double playback_time = 0.0;
+  ULONG frames_rendered = 0;
+  while (GetTickCount64() < deadline) {
+    if (notify.event() == MF_MEDIA_ENGINE_EVENT_ERROR)
+      return WaitForEngineMetadata(engine, notify);
+    MSG message;
+    while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+      TranslateMessage(&message);
+      DispatchMessageW(&message);
+    }
+    playback_time = engine->GetCurrentTime();
+    PROPVARIANT frames{};
+    hr = engine_ex->GetStatistics(MF_MEDIA_ENGINE_STATISTIC_FRAMES_RENDERED,
+                                  &frames);
+    frames_rendered = SUCCEEDED(hr) && frames.vt == VT_UI4 ? frames.ulVal : 0;
+    PropVariantClear(&frames);
+    if (playback_time > 0.2 && frames_rendered > 0)
+      break;
+    MsgWaitForMultipleObjectsEx(0, nullptr, 25, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+  }
+  std::printf("Windowed playback time: %.3f; rendered frames: %lu\n",
+              playback_time, frames_rendered);
+  return playback_time > 0.2 && frames_rendered > 0
+             ? S_OK
+             : HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+}
+
 HRESULT AttachNativeMseToEngine(const wchar_t* video = nullptr,
                                 const wchar_t* audio = nullptr,
-                                bool encrypted = false) {
+                                bool encrypted = false,
+                                HWND playback_window = nullptr) {
   ComPtr<IMFMediaEngineClassFactoryEx> factory;
   HRESULT hr = CoCreateInstance(CLSID_MFMediaEngineClassFactory, nullptr,
                                 CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
@@ -800,7 +851,8 @@ HRESULT AttachNativeMseToEngine(const wchar_t* video = nullptr,
   ComPtr<IMFMediaEngine> engine;
   hr = CreateMediaEngine(engine_factory.Get(), engine_notify.Get(),
                          extension.Get(), &engine,
-                         static_cast<IMFMediaEngineNeedKeyNotify*>(need_key.Get()));
+                         static_cast<IMFMediaEngineNeedKeyNotify*>(need_key.Get()),
+                         playback_window);
   if (FAILED(hr))
     return hr;
   BSTR url = SysAllocString(L"MFRendererSrc");
@@ -857,6 +909,8 @@ HRESULT AttachNativeMseToEngine(const wchar_t* video = nullptr,
         hr = E_UNEXPECTED;
     }
   }
+  if (SUCCEEDED(hr) && playback_window)
+    hr = VerifyWindowedPlayback(engine.Get(), *engine_notify.Get());
   engine->Shutdown();
   return hr;
 }
@@ -1089,8 +1143,10 @@ int wmain(int argc, wchar_t** argv) {
       argc == 4 && std::wcscmp(argv[1], L"--append-shared-file") == 0;
   const bool native_mse_encrypted =
       argc == 4 && std::wcscmp(argv[1], L"--append-encrypted-mse") == 0;
+  const bool windowed_mse =
+      argc == 4 && std::wcscmp(argv[1], L"--play-windowed-mse") == 0;
   const bool native_mse_tracks =
-      native_mse_encrypted ||
+      native_mse_encrypted || windowed_mse ||
       (argc == 4 && std::wcscmp(argv[1], L"--append-native-mse") == 0);
   if (argc != 2 && argc != 3 && !aggregate && !shared_file && !native_mse_tracks)
     return 2;
@@ -1100,7 +1156,26 @@ int wmain(int argc, wchar_t** argv) {
     return 1;
   hr = CheckResult("Start Media Foundation", MFStartup(MF_VERSION));
   if (SUCCEEDED(hr)) {
-    if (native_mse_tracks) {
+    if (windowed_mse) {
+      HWND parent = CreateWindowExW(0, L"STATIC", L"Native MSE playback",
+                                    WS_OVERLAPPEDWINDOW, CW_USEDEFAULT,
+                                    CW_USEDEFAULT, 240, 200, nullptr, nullptr,
+                                    GetModuleHandleW(nullptr), nullptr);
+      HWND video_window = parent ? CreateWindowExW(
+          0, L"STATIC", L"", WS_CHILD | WS_VISIBLE, 8, 8, 128, 128, parent,
+          nullptr, GetModuleHandleW(nullptr), nullptr) : nullptr;
+      if (video_window) {
+        ShowWindow(parent, SW_SHOWNOACTIVATE);
+        hr = CheckResult("Play native MSE through a child playback window",
+                         AttachNativeMseToEngine(argv[2], argv[3], false,
+                                                 video_window));
+      } else {
+        hr = CheckResult("Create child playback window",
+                         HRESULT_FROM_WIN32(GetLastError()));
+      }
+      if (parent)
+        DestroyWindow(parent);
+    } else if (native_mse_tracks) {
       if (native_mse_encrypted)
         hr = CheckNativeAggregate(argv[2], argv[3], true);
       if (SUCCEEDED(hr)) {
