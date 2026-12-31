@@ -11,6 +11,8 @@ jobs:
   save:
     runs-on: windows-2022
     timeout-minutes: 12
+    outputs:
+      resume_key: ${{ steps.handoff.outputs.resume_key }}
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
@@ -21,24 +23,21 @@ jobs:
       - name: Compile the cache probe
         shell: pwsh
         run: ./deps/test-rt81-cache-probe.ps1 -Expected miss
-      - name: End the build at a short deadline
+      - name: Exercise the build deadline
         id: cutoff
-        continue-on-error: true
         shell: pwsh
         run: |
-          $process = Start-Process -FilePath $env:ComSpec -ArgumentList '/d', '/c', 'ping -n 20 127.0.0.1' -NoNewWindow -PassThru
-          if ($process.WaitForExit(500)) { throw 'The deadline did not interrupt a running process' }
-          taskkill /PID $process.Id /T /F
-          if (!$process.WaitForExit(30000)) { throw 'The timed-out process did not exit' }
+          python ./deps/rt81-build-with-deadline.py 0.8 $env:ComSpec /d /c 'ping -n 20 127.0.0.1'
+          if ($LASTEXITCODE -ne 124) { throw 'The build did not request a checkpoint' }
+          python ./deps/rt81-build-with-deadline.py 0.8 $env:ComSpec /d /c 'echo FAILED: probe.obj && ping -n 20 127.0.0.1'
+          if ($LASTEXITCODE -ne 1) { throw 'A real failure was handled as a timeout' }
           'interrupted=true' >> $env:GITHUB_OUTPUT
-          throw 'Simulated build deadline'
+          $global:LASTEXITCODE = 0
       - name: Checkpoint the interrupted build
-        if: ${{ !cancelled() && steps.cutoff.outcome == 'failure' }}
+        if: steps.cutoff.outputs.interrupted == 'true'
         id: snapshot
         shell: pwsh
-        run: |
-          if ('${{ steps.cutoff.outputs.interrupted }}' -ne 'true') { throw 'The deadline test failed' }
-          ./deps/rt81-compiler-cache.ps1 -Phase Snapshot
+        run: ./deps/rt81-compiler-cache.ps1 -Phase Snapshot
       - name: Archive the compiler checkpoint
         if: steps.snapshot.outputs.available == 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -46,8 +45,23 @@ jobs:
           path: ${{ runner.temp }}/rt81-sccache
           key: rt81-cache-roundtrip-${{ github.run_id }}-${{ github.run_attempt }}
 
+      - name: Verify the saved checkpoint
+        id: cache_probe
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/rt81-sccache
+          key: rt81-cache-roundtrip-${{ github.run_id }}-${{ github.run_attempt }}
+          lookup-only: true
+          fail-on-cache-miss: true
+      - name: Hand the cache key to the next runner
+        if: steps.cache_probe.outputs.cache-hit == 'true'
+        id: handoff
+        shell: pwsh
+        run: '"resume_key=rt81-cache-roundtrip-${{ github.run_id }}-${{ github.run_attempt }}" >> $env:GITHUB_OUTPUT'
+
   restore:
     needs: save
+    if: needs.save.outputs.resume_key != ''
     runs-on: windows-2022
     timeout-minutes: 12
     steps:
@@ -61,7 +75,7 @@ jobs:
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ runner.temp }}/rt81-sccache
-          key: rt81-cache-roundtrip-${{ github.run_id }}-${{ github.run_attempt }}
+          key: ${{ needs.save.outputs.resume_key }}
           fail-on-cache-miss: true
       - name: Activate the restored checkpoint
         shell: pwsh
