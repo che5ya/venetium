@@ -12,12 +12,25 @@ on:
       last_segment:
         type: boolean
         default: false
+      warm_seed_job:
+        type: string
+        default: ''
+      warm_index:
+        type: number
+        default: 0
+      warm_count:
+        type: number
+        default: 1
+      merge_warm_cache:
+        type: boolean
+        default: false
     outputs:
       resume_key:
         description: Verified cache key after a planned build cutoff
         value: ${{ jobs.arm32-browser.outputs.resume_key }}
 
 permissions:
+  actions: read
   contents: read
 
 jobs:
@@ -58,6 +71,18 @@ jobs:
       - name: Activate the restored compiler cache
         shell: pwsh
         run: ./deps/rt81-compiler-cache.ps1 -Phase Activate
+
+      - name: Download the completed cache shards
+        if: inputs.merge_warm_cache
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: rt81-playready-cache-shard-*
+          path: ${{ runner.temp }}/rt81-cache-shards
+
+      - name: Merge the cache shards
+        if: inputs.merge_warm_cache
+        shell: pwsh
+        run: python ./deps/rt81-cache-delta.py merge "$env:RUNNER_TEMP/rt81-cache-shards" $env:SCCACHE_DIR
 
       - name: Synchronize pinned Chromium and Windows build tools
         shell: pwsh
@@ -109,6 +134,7 @@ jobs:
         run: ./deps/prepare-rt81-arm32-browser.ps1
 
       - name: Check declared inputs for the full browser target
+        if: inputs.warm_seed_job == ''
         shell: pwsh
         run: |
           $ninja = Join-Path $env:CHROMIUM_SRC 'third_party/ninja/ninja.exe'
@@ -116,9 +142,29 @@ jobs:
           python3 ./deps/check-rt81-ninja-inputs.py $ninja $out
           if ($LASTEXITCODE -ne 0) { throw 'The Chromium build is missing declared inputs' }
 
+      - name: Prepare the Ninja cache shard
+        if: inputs.warm_seed_job != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RT81_SEED_JOB: ${{ inputs.warm_seed_job }}
+          RT81_SHARD_INDEX: ${{ inputs.warm_index }}
+          RT81_SHARD_COUNT: ${{ inputs.warm_count }}
+        run: |
+          $ninja = Join-Path $env:CHROMIUM_SRC 'third_party/ninja/ninja.exe'
+          $out = Join-Path $env:CHROMIUM_SRC $env:CHROMIUM_OUT
+          $log = Join-Path $env:RUNNER_TEMP 'rt81-seed.log'
+          gh api "repos/$env:GITHUB_REPOSITORY/actions/jobs/$env:RT81_SEED_JOB/logs" > $log
+          if ($LASTEXITCODE -ne 0) { throw 'Could not download the seed job log' }
+          python ./deps/rt81-cache-delta.py record $env:SCCACHE_DIR "$env:RUNNER_TEMP/rt81-seed-cache.txt"
+          if ($LASTEXITCODE -ne 0) { throw 'Could not read the seed cache inventory' }
+          python ./deps/check-rt81-ninja-inputs.py $ninja $out --seed-log $log --shard-index $env:RT81_SHARD_INDEX --shard-count $env:RT81_SHARD_COUNT
+
       - name: Build the Chromium browser
         id: browser
         shell: pwsh
+        env:
+          RT81_SEED_JOB: ${{ inputs.warm_seed_job }}
         run: |
           $ErrorActionPreference = 'Stop'
           Set-Location -LiteralPath $env:CHROMIUM_SRC
@@ -144,6 +190,9 @@ jobs:
           $featureTargets = $featureObjects -join ' '
           $targets = ($objects + 'chrome') -join ' '
           $command = "call autoninja -C $env:CHROMIUM_OUT -k 0 $featureTargets && autoninja -C $env:CHROMIUM_OUT -k 0 $targets"
+          if ($env:RT81_SEED_JOB) {
+            $command = "autoninja -C $env:CHROMIUM_OUT -f rt81-cache-shard.ninja -k 0 rt81_cache_shard"
+          }
           python3 "$env:GITHUB_WORKSPACE/deps/rt81-build-with-deadline.py" $remaining $env:ComSpec /d /c $command
           if ($LASTEXITCODE -eq 124) {
             'deadline=true' >> $env:GITHUB_OUTPUT
@@ -151,6 +200,7 @@ jobs:
             return
           }
           if ($LASTEXITCODE -ne 0) { throw "Chromium browser target failed (exit $LASTEXITCODE)" }
+          if ($env:RT81_SEED_JOB) { return }
 
           foreach ($object in $objects) {
             $headers = & $env:VENETIUM_LLVM_READOBJ --file-headers "$env:CHROMIUM_OUT/$object"
@@ -166,8 +216,25 @@ jobs:
         shell: pwsh
         run: ./deps/rt81-compiler-cache.ps1 -Phase Snapshot
 
+      - name: Export completed shard compilations
+        id: cache_delta
+        if: ${{ !cancelled() && inputs.warm_seed_job != '' && steps.checkpoint.outputs.available == 'true' }}
+        shell: pwsh
+        run: |
+          python ./deps/rt81-cache-delta.py export "$env:RUNNER_TEMP/rt81-sccache" "$env:RUNNER_TEMP/rt81-seed-cache.txt" "$env:RUNNER_TEMP/rt81-cache-delta"
+
+      - name: Upload the cache shard
+        if: ${{ !cancelled() && steps.cache_delta.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rt81-playready-cache-shard-${{ inputs.warm_index }}
+          path: ${{ runner.temp }}/rt81-cache-delta/
+          if-no-files-found: warn
+          compression-level: 0
+          retention-days: 2
+
       - name: Save the browser compiler cache
-        if: ${{ !cancelled() && steps.checkpoint.outputs.available == 'true' }}
+        if: ${{ !cancelled() && inputs.warm_seed_job == '' && steps.checkpoint.outputs.available == 'true' }}
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ runner.temp }}/rt81-sccache
@@ -175,7 +242,7 @@ jobs:
 
       - name: Verify the compiler checkpoint can be restored
         id: cache_probe
-        if: ${{ !cancelled() && steps.checkpoint.outputs.available == 'true' }}
+        if: ${{ !cancelled() && inputs.warm_seed_job == '' && steps.checkpoint.outputs.available == 'true' }}
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ runner.temp }}/rt81-sccache
@@ -185,7 +252,7 @@ jobs:
 
       - name: Hand off the verified checkpoint
         id: handoff
-        if: steps.browser.outputs.deadline == 'true'
+        if: inputs.warm_seed_job == '' && steps.browser.outputs.deadline == 'true'
         shell: pwsh
         run: |
           if ('${{ steps.cache_probe.outputs.cache-hit }}' -ne 'true') {
@@ -199,7 +266,7 @@ jobs:
 
       - name: Create and verify the ARM32 PlayReady portable package
         id: portable
-        if: ${{ !cancelled() && steps.browser.outcome == 'success' && steps.browser.outputs.deadline != 'true' }}
+        if: ${{ !cancelled() && inputs.warm_seed_job == '' && steps.browser.outcome == 'success' && steps.browser.outputs.deadline != 'true' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'

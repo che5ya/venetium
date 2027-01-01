@@ -17,12 +17,21 @@ on:
       - package/portable.py
       - package/start-rt81-playready.cmd
       - patches/experimental/rt81-playready-native-mse.patch
+  workflow_call:
+    inputs:
+      initial_resume_from:
+        type: string
+        default: ''
+      merge_warm_cache:
+        type: boolean
+        default: false
 
 permissions:
+  actions: read
   contents: read
 
 concurrency:
-  group: rt81-arm32-playready-${{ github.ref }}
+  group: rt81-arm32-${{ inputs.merge_warm_cache && 'parallel' || 'playready' }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -30,6 +39,8 @@ jobs:
     uses: ./.github/workflows/rt81-arm32-portable-job.yml
     with:
       segment: 1
+      resume_from: ${{ inputs.initial_resume_from || '' }}
+      merge_warm_cache: ${{ inputs.merge_warm_cache || false }}
 
   pass-2:
     needs: pass-1
