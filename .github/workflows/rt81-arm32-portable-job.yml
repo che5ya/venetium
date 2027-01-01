@@ -72,6 +72,23 @@ jobs:
         shell: pwsh
         run: ./deps/rt81-compiler-cache.ps1 -Phase Activate
 
+      - name: Download the seed job log and record its cache entries
+        if: inputs.warm_seed_job != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RT81_SEED_JOB: ${{ inputs.warm_seed_job }}
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP 'rt81-seed.log'
+          $uri = "https://api.github.com/repos/$env:GITHUB_REPOSITORY/actions/jobs/$env:RT81_SEED_JOB/logs"
+          $headers = @{
+            Authorization = "Bearer $env:GH_TOKEN"
+            'X-GitHub-Api-Version' = '2022-11-28'
+          }
+          # Save the response as data. Previous job logs contain ANSI controls.
+          Invoke-WebRequest -Uri $uri -Headers $headers -OutFile $log
+          python ./deps/rt81-cache-delta.py record $env:SCCACHE_DIR "$env:RUNNER_TEMP/rt81-seed-cache.txt"
+
       - name: Download the completed cache shards
         if: inputs.merge_warm_cache
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -146,18 +163,12 @@ jobs:
         if: inputs.warm_seed_job != ''
         shell: pwsh
         env:
-          GH_TOKEN: ${{ github.token }}
-          RT81_SEED_JOB: ${{ inputs.warm_seed_job }}
           RT81_SHARD_INDEX: ${{ inputs.warm_index }}
           RT81_SHARD_COUNT: ${{ inputs.warm_count }}
         run: |
           $ninja = Join-Path $env:CHROMIUM_SRC 'third_party/ninja/ninja.exe'
           $out = Join-Path $env:CHROMIUM_SRC $env:CHROMIUM_OUT
           $log = Join-Path $env:RUNNER_TEMP 'rt81-seed.log'
-          gh api "repos/$env:GITHUB_REPOSITORY/actions/jobs/$env:RT81_SEED_JOB/logs" > $log
-          if ($LASTEXITCODE -ne 0) { throw 'Could not download the seed job log' }
-          python ./deps/rt81-cache-delta.py record $env:SCCACHE_DIR "$env:RUNNER_TEMP/rt81-seed-cache.txt"
-          if ($LASTEXITCODE -ne 0) { throw 'Could not read the seed cache inventory' }
           python ./deps/check-rt81-ninja-inputs.py $ninja $out --seed-log $log --shard-index $env:RT81_SHARD_INDEX --shard-count $env:RT81_SHARD_COUNT
 
       - name: Build the Chromium browser

@@ -5,6 +5,9 @@ on:
     branches: [codex/rt81-arm32-portable-build]
     paths:
       - .github/workflows/rt81-arm32-cache-shards.yml
+      - .github/workflows/rt81-arm32-portable-job.yml
+      - deps/check-rt81-ninja-inputs.py
+      - deps/rt81-cache-delta.py
 
 permissions:
   actions: read
