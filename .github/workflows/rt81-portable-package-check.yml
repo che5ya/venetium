@@ -1,0 +1,101 @@
+name: Verify RT 8.1 ARM32 portable packaging
+
+on:
+  push:
+    branches: [codex/rt81-portable-package-check]
+    paths:
+      - .github/workflows/rt81-portable-package-check.yml
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+
+      - name: Package a synthetic ARM32 executable and DLL
+        shell: pwsh
+        run: |
+          function Invoke-Native([scriptblock] $Command) {
+            & $Command
+            if ($LASTEXITCODE -ne 0) { throw "Exit ${LASTEXITCODE}: $Command" }
+          }
+          $root = Join-Path $env:RUNNER_TEMP 'rt81-package-check'
+          $src = Join-Path $root 'chromium'
+          $out = Join-Path $src 'out/arm-rt81'
+          $overlay = Join-Path $root 'overlay'
+          $gnZip = Join-Path $root 'gn.zip'
+          $zip = Join-Path $root 'rt81-packaging-fixture.zip'
+          New-Item -ItemType Directory -Path $src, $out, $overlay | Out-Null
+
+          $gnVersion = 'git_revision:3357c4f51b1a9e676378c695dd9c7e9911c35ee6'
+          Invoke-WebRequest -Uri "https://chrome-infra-packages.appspot.com/dl/gn/gn/windows-amd64/+/$gnVersion" -OutFile $gnZip
+          if ((Get-FileHash $gnZip -Algorithm SHA256).Hash -ne '77e77e2f0d7bea1992769343c68ab4312b8151c5a433f30301b365dd8e0f8687') {
+            throw 'Unexpected pinned GN archive'
+          }
+          Expand-Archive -LiteralPath $gnZip -DestinationPath $root
+          $env:VENETIUM_GN = Join-Path $root 'gn.exe'
+          $env:VENETIUM_LLVM_READOBJ = (Get-Command llvm-readobj.exe -ErrorAction Stop).Source
+          $env:VENETIUM_CHROMIUM_SRC = $src
+
+          $rev = 'a432ac4385eeea1fffb88bb8785f778918a1a322'
+          $base = "https://raw.githubusercontent.com/chromium/chromium/$rev"
+          $release = 'chrome/installer/mini_installer/chrome.release'
+          $files = 'chrome/tools/build/win/FILES.cfg'
+          foreach ($path in $release, $files) {
+            $destination = Join-Path $src $path
+            New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force | Out-Null
+            Invoke-WebRequest -Uri "$base/$path" -OutFile $destination
+          }
+          Invoke-Native { tar.exe -xf ./deps/rt81-ci-overlay.tar.gz -C $overlay patches/chromium.patch }
+          Invoke-Native { git -C $src init --quiet }
+          Invoke-Native { git -C $src apply "--include=$release" "$overlay/patches/chromium.patch" }
+
+          'buildconfig = "//BUILDCONFIG.gn"' | Set-Content "$src/.gn"
+          @'
+          declare_args() {
+            is_chrome_branded = false
+            enable_hidpi = true
+            use_v8_context_snapshot = true
+            include_both_v8_snapshots = false
+            dawn_use_built_dxc = false
+            is_component_ffmpeg = false
+            is_component_build = false
+            enable_swiftshader = false
+          }
+          set_default_toolchain("//:package_toolchain")
+          '@ | Set-Content "$src/BUILDCONFIG.gn"
+          @'
+          toolchain("package_toolchain") {
+            tool("stamp") {
+              command = "echo {{output}}"
+            }
+          }
+          group("package") {
+          }
+          '@ | Set-Content "$src/BUILD.gn"
+          Push-Location $src
+          try {
+            Invoke-Native { & $env:VENETIUM_GN gen out/arm-rt81 }
+          } finally {
+            Pop-Location
+          }
+
+          @'
+          __declspec(dllexport) const char rt81_package_feature[] = "LegacyPlayReadyOnWinRT";
+          int start(void) { return 0; }
+          '@ | Set-Content "$root/fixture.c"
+          $object = Join-Path $root 'fixture.obj'
+          Invoke-Native { clang.exe --target=thumbv7a-pc-windows-msvc -c "$root/fixture.c" -o $object }
+          Invoke-Native { lld-link.exe /machine:arm /nodefaultlib /entry:start /subsystem:windows "/out:$out/venetium.exe" $object }
+          Invoke-Native { lld-link.exe /machine:arm /nodefaultlib /dll /noentry "/out:$out/chrome.dll" $object }
+          Copy-Item ./package/icons/tile-classic.xml "$out/venetium.VisualElementsManifest.xml"
+          ./installer/build-set-icon.ps1 -OutDir $out
+          Invoke-Native { python ./package/portable.py zip $out arm32 $zip --rt81-playready-launcher }
+          Invoke-Native { python -m zipfile --test $zip }
+          Invoke-Native { python -c "import sys, zipfile; files = zipfile.ZipFile(sys.argv[1]).namelist(); assert any(f.endswith('/Start PlayReady.cmd') for f in files); print(f'{len(files)} verified fixture entries')" $zip }
