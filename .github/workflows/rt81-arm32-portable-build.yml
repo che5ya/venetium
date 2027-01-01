@@ -25,6 +25,12 @@ on:
       merge_warm_cache:
         type: boolean
         default: false
+      warm_artifact_run:
+        type: string
+        default: ''
+      checkpoint_ninja:
+        type: boolean
+        default: false
 
 permissions:
   actions: read
@@ -41,6 +47,8 @@ jobs:
       segment: 1
       resume_from: ${{ inputs.initial_resume_from || '' }}
       merge_warm_cache: ${{ inputs.merge_warm_cache || false }}
+      warm_artifact_run: ${{ inputs.warm_artifact_run || '' }}
+      checkpoint_ninja: ${{ inputs.checkpoint_ninja || false }}
 
   pass-2:
     needs: pass-1
@@ -49,6 +57,8 @@ jobs:
     with:
       segment: 2
       resume_from: ${{ needs.pass-1.outputs.resume_key }}
+      resume_ninja_from: ${{ needs.pass-1.outputs.ninja_key }}
+      checkpoint_ninja: ${{ inputs.checkpoint_ninja || false }}
 
   pass-3:
     needs: pass-2
@@ -57,6 +67,8 @@ jobs:
     with:
       segment: 3
       resume_from: ${{ needs.pass-2.outputs.resume_key }}
+      resume_ninja_from: ${{ needs.pass-2.outputs.ninja_key }}
+      checkpoint_ninja: ${{ inputs.checkpoint_ninja || false }}
 
   pass-4:
     needs: pass-3
@@ -65,6 +77,8 @@ jobs:
     with:
       segment: 4
       resume_from: ${{ needs.pass-3.outputs.resume_key }}
+      resume_ninja_from: ${{ needs.pass-3.outputs.ninja_key }}
+      checkpoint_ninja: ${{ inputs.checkpoint_ninja || false }}
 
   pass-5:
     needs: pass-4
@@ -73,6 +87,8 @@ jobs:
     with:
       segment: 5
       resume_from: ${{ needs.pass-4.outputs.resume_key }}
+      resume_ninja_from: ${{ needs.pass-4.outputs.ninja_key }}
+      checkpoint_ninja: ${{ inputs.checkpoint_ninja || false }}
 
   pass-6:
     needs: pass-5
@@ -81,6 +97,8 @@ jobs:
     with:
       segment: 6
       resume_from: ${{ needs.pass-5.outputs.resume_key }}
+      resume_ninja_from: ${{ needs.pass-5.outputs.ninja_key }}
+      checkpoint_ninja: ${{ inputs.checkpoint_ninja || false }}
 
   pass-7:
     needs: pass-6
@@ -89,6 +107,8 @@ jobs:
     with:
       segment: 7
       resume_from: ${{ needs.pass-6.outputs.resume_key }}
+      resume_ninja_from: ${{ needs.pass-6.outputs.ninja_key }}
+      checkpoint_ninja: ${{ inputs.checkpoint_ninja || false }}
 
   pass-8:
     needs: pass-7
@@ -97,4 +117,6 @@ jobs:
     with:
       segment: 8
       resume_from: ${{ needs.pass-7.outputs.resume_key }}
+      resume_ninja_from: ${{ needs.pass-7.outputs.ninja_key }}
+      checkpoint_ninja: ${{ inputs.checkpoint_ninja || false }}
       last_segment: true

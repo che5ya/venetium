@@ -66,7 +66,7 @@ jobs:
 
           New-Fixture
           Invoke-Native { & $ninja -C $out first.obj }
-          Invoke-Native { python $checkpoint save $ninja $root $out $archive fixture }
+          Invoke-Native { python $checkpoint save $ninja $root $out $archive fixture --max-bytes (8MB) }
           Move-Item -LiteralPath $root -Destination "$work/previous"
 
           New-Fixture

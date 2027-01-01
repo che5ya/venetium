@@ -79,7 +79,15 @@ def successful_outputs(out):
     return results
 
 
-def save(ninja, root, out, archive, identity):
+def output_order(name):
+    if name.endswith((".h", ".inc")):
+        return 0, name
+    if name.endswith(".obj"):
+        return 1, name
+    return 2, name
+
+
+def save(ninja, root, out, archive, identity, max_bytes):
     input_state = {
         path.relative_to(root).as_posix(): [path.stat().st_mtime_ns, file_hash(path)]
         for path in input_paths(ninja, out, root)
@@ -88,15 +96,24 @@ def save(ninja, root, out, archive, identity):
     previous = out / METADATA
     old_outputs = json.loads(previous.read_text(encoding="utf-8"))["outputs"] if previous.is_file() else {}
     archive.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(archive, "x", zipfile.ZIP_DEFLATED, compresslevel=1) as checkpoint:
-        for name, record in sorted(successful_outputs(out).items()):
+    completed = successful_outputs(out)
+    # Reserve space for the Ninja logs, manifest and ZIP central directory.
+    limit = max_bytes - min(max_bytes // 4, 128 << 20)
+    with archive.open("xb") as stream, zipfile.ZipFile(
+        stream, "w", zipfile.ZIP_DEFLATED, compresslevel=1
+    ) as checkpoint:
+        for name in sorted(completed, key=output_order):
             path = inside(out, name)
+            stats = path.stat()
+            if limit and stream.tell() + stats.st_size + (64 << 10) > limit:
+                continue
+            record = completed[name]
             digest = file_hash(path)
             old = old_outputs.get(name)
             if old is not None and record == old[2] and digest != old[1]:
                 # A rebuild changed the output but never recorded success.
                 continue
-            outputs[name] = [path.stat().st_mtime_ns, digest, record]
+            outputs[name] = [stats.st_mtime_ns, digest, record]
             checkpoint.write(path, f"out/{name}")
         if not outputs:
             raise ValueError("No completed Ninja outputs are available")
@@ -112,7 +129,10 @@ def save(ninja, root, out, archive, identity):
             "outputs": outputs,
         }
         checkpoint.writestr(METADATA, json.dumps(metadata))
-    print(f"Saved {len(outputs):,} completed outputs and {len(input_state):,} input timestamps")
+    if max_bytes and archive.stat().st_size > max_bytes:
+        raise ValueError("The Ninja output checkpoint exceeds its cache budget")
+    print(f"Saved {len(outputs):,} of {len(completed):,} completed outputs "
+          f"and {len(input_state):,} input timestamps")
 
 
 def restore(ninja, root, out, archive, identity):
@@ -166,10 +186,14 @@ def main():
     parser.add_argument("out", type=Path)
     parser.add_argument("archive", type=Path)
     parser.add_argument("identity")
+    parser.add_argument("--max-bytes", type=int, default=0)
     options = parser.parse_args()
-    operation = save if options.operation == "save" else restore
-    operation(options.ninja.absolute(), options.root.absolute(),
-              options.out.absolute(), options.archive.absolute(), options.identity)
+    paths = (options.ninja.absolute(), options.root.absolute(),
+             options.out.absolute(), options.archive.absolute())
+    if options.operation == "save":
+        save(*paths, options.identity, options.max_bytes)
+    else:
+        restore(*paths, options.identity)
 
 
 if __name__ == "__main__":

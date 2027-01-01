@@ -9,6 +9,12 @@ on:
       resume_from:
         type: string
         default: ''
+      resume_ninja_from:
+        type: string
+        default: ''
+      checkpoint_ninja:
+        type: boolean
+        default: false
       last_segment:
         type: boolean
         default: false
@@ -24,10 +30,16 @@ on:
       merge_warm_cache:
         type: boolean
         default: false
+      warm_artifact_run:
+        type: string
+        default: ''
     outputs:
       resume_key:
         description: Verified cache key after a planned build cutoff
         value: ${{ jobs.arm32-browser.outputs.resume_key }}
+      ninja_key:
+        description: Verified Ninja output checkpoint after a planned build cutoff
+        value: ${{ jobs.arm32-browser.outputs.ninja_key }}
 
 permissions:
   actions: read
@@ -38,10 +50,12 @@ jobs:
     name: Windows ARM32 segment ${{ inputs.segment }}
     outputs:
       resume_key: ${{ steps.handoff.outputs.resume_key }}
+      ninja_key: ${{ steps.handoff.outputs.ninja_key }}
     runs-on: windows-2022
     timeout-minutes: 360
     env:
       RT81_CACHE_KEY: rt81-full-v1-Windows-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.segment }}
+      RT81_NINJA_KEY: rt81-ninja-v1-Windows-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.segment }}
       DEPOT_TOOLS_UPDATE: '0'
       DEPOT_TOOLS_WIN_TOOLCHAIN: '0'
       GYP_MSVS_VERSION: '2022'
@@ -95,6 +109,8 @@ jobs:
         with:
           pattern: rt81-playready-cache-shard-*
           path: ${{ runner.temp }}/rt81-cache-shards
+          github-token: ${{ inputs.warm_artifact_run != '' && github.token || '' }}
+          run-id: ${{ inputs.warm_artifact_run || github.run_id }}
 
       - name: Merge the cache shards
         if: inputs.merge_warm_cache
@@ -170,6 +186,25 @@ jobs:
           $out = Join-Path $env:CHROMIUM_SRC $env:CHROMIUM_OUT
           $log = Join-Path $env:RUNNER_TEMP 'rt81-seed.log'
           python ./deps/check-rt81-ninja-inputs.py $ninja $out --seed-log $log --shard-index $env:RT81_SHARD_INDEX --shard-count $env:RT81_SHARD_COUNT
+
+      - name: Download the Ninja output checkpoint
+        id: ninja_restore
+        if: inputs.resume_ninja_from != ''
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/rt81-ninja-checkpoint.zip
+          key: ${{ inputs.resume_ninja_from }}
+
+      - name: Verify and restore completed Ninja outputs
+        if: steps.ninja_restore.outputs.cache-hit == 'true'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $root = Split-Path -Parent $env:CHROMIUM_SRC
+          $out = Join-Path $env:CHROMIUM_SRC $env:CHROMIUM_OUT
+          $ninja = Join-Path $env:CHROMIUM_SRC 'third_party/ninja/ninja.exe'
+          python ./deps/rt81-ninja-checkpoint.py restore $ninja $root $out "${{ runner.temp }}/rt81-ninja-checkpoint.zip" "$env:GITHUB_SHA-$env:ImageVersion"
 
       - name: Build the Chromium browser
         id: browser
@@ -261,6 +296,41 @@ jobs:
           lookup-only: true
           fail-on-cache-miss: true
 
+      - name: Save completed Ninja outputs
+        id: ninja_snapshot
+        if: inputs.checkpoint_ninja && steps.browser.outputs.deadline == 'true'
+        continue-on-error: true
+        timeout-minutes: 8
+        shell: pwsh
+        run: |
+          $root = Split-Path -Parent $env:CHROMIUM_SRC
+          $out = Join-Path $env:CHROMIUM_SRC $env:CHROMIUM_OUT
+          $ninja = Join-Path $env:CHROMIUM_SRC 'third_party/ninja/ninja.exe'
+          $archive = Join-Path $env:RUNNER_TEMP 'rt81-ninja-checkpoint.zip'
+          # The existing compiler cache is capped at 6 GiB. Keep their
+          # combined maximum below the included 10 GiB repository cache.
+          python ./deps/rt81-ninja-checkpoint.py save $ninja $root $out $archive "$env:GITHUB_SHA-$env:ImageVersion" --max-bytes (3GB)
+
+      - name: Upload the Ninja output checkpoint
+        id: ninja_save
+        if: steps.ninja_snapshot.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 10
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/rt81-ninja-checkpoint.zip
+          key: ${{ env.RT81_NINJA_KEY }}
+
+      - name: Verify the Ninja checkpoint can be restored
+        id: ninja_probe
+        if: steps.ninja_save.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/rt81-ninja-checkpoint.zip
+          key: ${{ env.RT81_NINJA_KEY }}
+          lookup-only: true
+
       - name: Hand off the verified checkpoint
         id: handoff
         if: inputs.warm_seed_job == '' && steps.browser.outputs.deadline == 'true'
@@ -270,6 +340,9 @@ jobs:
             throw 'The build stopped before it produced a restorable checkpoint'
           }
           "resume_key=$env:RT81_CACHE_KEY" >> $env:GITHUB_OUTPUT
+          if ('${{ steps.ninja_probe.outputs.cache-hit }}' -eq 'true') {
+            "ninja_key=$env:RT81_NINJA_KEY" >> $env:GITHUB_OUTPUT
+          }
           "Saved a verified browser checkpoint under $env:RT81_CACHE_KEY." >> $env:GITHUB_STEP_SUMMARY
           if ('${{ inputs.last_segment }}' -eq 'true') {
             throw 'The build is incomplete. The saved checkpoint is ready for the next workflow attempt.'
