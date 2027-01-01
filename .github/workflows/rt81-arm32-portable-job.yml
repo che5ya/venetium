@@ -105,6 +105,7 @@ jobs:
 
       - name: Download the completed cache shards
         if: inputs.merge_warm_cache
+        continue-on-error: ${{ inputs.warm_artifact_run != '' }}
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: rt81-playready-cache-shard-*
@@ -114,6 +115,7 @@ jobs:
 
       - name: Merge the cache shards
         if: inputs.merge_warm_cache
+        continue-on-error: ${{ inputs.warm_artifact_run != '' }}
         shell: pwsh
         run: python ./deps/rt81-cache-delta.py merge "$env:RUNNER_TEMP/rt81-cache-shards" $env:SCCACHE_DIR
 

@@ -37,7 +37,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: rt81-arm32-${{ inputs.merge_warm_cache && 'parallel' || 'playready' }}-${{ github.ref }}
+  group: rt81-arm32-${{ inputs.checkpoint_ninja && 'incremental' || inputs.merge_warm_cache && 'parallel' || 'playready' }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -59,6 +59,8 @@ jobs:
       resume_from: ${{ needs.pass-1.outputs.resume_key }}
       resume_ninja_from: ${{ needs.pass-1.outputs.ninja_key }}
       checkpoint_ninja: ${{ inputs.checkpoint_ninja || false }}
+      merge_warm_cache: ${{ inputs.warm_artifact_run != '' && !inputs.merge_warm_cache }}
+      warm_artifact_run: ${{ inputs.warm_artifact_run || '' }}
 
   pass-3:
     needs: pass-2

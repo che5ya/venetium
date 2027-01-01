@@ -1,0 +1,21 @@
+name: RT 8.1 ARM32 PlayReady incremental build
+
+on:
+  push:
+    branches: [codex/rt81-arm32-portable-build]
+    paths:
+      - .github/workflows/rt81-arm32-incremental-build.yml
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/rt81-arm32-portable-build.yml
+    with:
+      initial_resume_from: rt81-full-v1-Windows-53031854645-1-4
+      checkpoint_ninja: true
+      # The first segment can build immediately. The next segment can
+      # merge what the already-running parallel job has uploaded by then.
+      warm_artifact_run: '53183542401'
