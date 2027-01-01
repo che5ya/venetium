@@ -1,0 +1,89 @@
+name: Verify the RT 8.1 Ninja output checkpoint
+
+on:
+  push:
+    branches: [codex/rt81-output-checkpoint]
+    paths:
+      - .github/workflows/rt81-output-checkpoint.yml
+      - deps/rt81-ninja-checkpoint.py
+
+permissions:
+  contents: read
+
+jobs:
+  resume:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resume an interrupted Thumb-2 build from saved outputs
+        shell: pwsh
+        run: |
+          function Invoke-Native([scriptblock] $Command) {
+            & $Command
+            if ($LASTEXITCODE -ne 0) { throw "Exit ${LASTEXITCODE}: $Command" }
+          }
+          $work = Join-Path $env:RUNNER_TEMP 'rt81-output-check'
+          $root = Join-Path $work 'src'
+          $out = Join-Path $root 'out'
+          $archive = Join-Path $work 'checkpoint.zip'
+          $ninjaZip = Join-Path $work 'ninja.zip'
+          $ninja = Join-Path $work 'ninja.exe'
+          $checkpoint = './deps/rt81-ninja-checkpoint.py'
+          New-Item -ItemType Directory $work | Out-Null
+          $uri = 'https://chrome-infra-packages.appspot.com/dl/infra/3pp/tools/ninja/windows-amd64/+/version:3@1.12.1.chromium.4'
+          Invoke-WebRequest -Uri $uri -OutFile $ninjaZip
+          if ((Get-FileHash $ninjaZip -Algorithm SHA256).Hash -ne '0cf1cb1b9d2b8d2d14a9fd38b984f17dd853115db682880b21ceee45e91deb50') {
+            throw 'Unexpected pinned Ninja archive'
+          }
+          Expand-Archive -LiteralPath $ninjaZip -DestinationPath $work
+          function New-Fixture {
+            New-Item -ItemType Directory -Path $out -Force | Out-Null
+            '#define AVAILABLE 11' | Set-Content "$root/seed.h" -Encoding ascii
+            '#define LOCAL 7' | Set-Content "$root/local.h" -Encoding ascii
+            @'
+          #include "local.h"
+          #include "out/generated.h"
+          int first(void) { return LOCAL + AVAILABLE; }
+          '@ | Set-Content "$root/first.c" -Encoding ascii
+            'int second(void) { return 32; }' | Set-Content "$root/second.c" -Encoding ascii
+            @'
+          rule compile
+            command = clang-cl.exe --target=thumbv7a-pc-windows-msvc /nologo /showIncludes /c $in /Fo$out
+            deps = msvc
+          rule generate
+            command = cmd /d /c copy /y $in $out
+            restat = 1
+          build generated.h: generate ../seed.h
+          build first.obj: compile ../first.c | generated.h
+          build second.obj: compile ../second.c
+          build chrome: phony first.obj second.obj
+          '@ | Set-Content "$out/build.ninja" -Encoding ascii
+          }
+
+          New-Fixture
+          Invoke-Native { & $ninja -C $out first.obj }
+          Invoke-Native { python $checkpoint save $ninja $root $out $archive fixture }
+          Move-Item -LiteralPath $root -Destination "$work/previous"
+
+          New-Fixture
+          Invoke-Native { python $checkpoint restore $ninja $root $out $archive fixture }
+          $commands = (Invoke-Native { & $ninja -C $out -n -v chrome }) -join "`n"
+          if ($commands -notmatch 'second\.obj' -or $commands -match 'first\.obj|copy /y') {
+            throw "Expected only the unfinished compilation: $commands"
+          }
+          $commands
+          Invoke-Native { & $ninja -C $out chrome }
+
+          Move-Item -LiteralPath $root -Destination "$work/restored"
+          New-Fixture
+          '#define LOCAL 9' | Set-Content "$root/local.h" -Encoding ascii
+          python $checkpoint restore $ninja $root $out $archive fixture
+          if ($LASTEXITCODE -eq 0 -or (Test-Path "$out/first.obj")) {
+            throw 'Changed input must reject the checkpoint before restoring outputs'
+          }
+          $global:LASTEXITCODE = 0
+          Write-Output 'Verified incremental build and rejection of changed source'
