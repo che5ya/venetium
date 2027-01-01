@@ -55,7 +55,7 @@ jobs:
             command = clang-cl.exe --target=thumbv7a-pc-windows-msvc /nologo /showIncludes /c $in /Fo$out
             deps = msvc
           rule generate
-            command = cmd /d /c copy /y $in $out
+            command = python -c "import shutil, sys; shutil.copyfile(sys.argv[1], sys.argv[2])" $in $out
             restat = 1
           build generated.h: generate ../seed.h
           build first.obj: compile ../first.c | generated.h
@@ -72,7 +72,7 @@ jobs:
           New-Fixture
           Invoke-Native { python $checkpoint restore $ninja $root $out $archive fixture }
           $commands = (Invoke-Native { & $ninja -C $out -n -v chrome }) -join "`n"
-          if ($commands -notmatch 'second\.obj' -or $commands -match 'first\.obj|copy /y') {
+          if ($commands -notmatch 'second\.obj' -or $commands -match 'first\.obj|shutil\.copyfile') {
             throw "Expected only the unfinished compilation: $commands"
           }
           $commands
