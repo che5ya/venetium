@@ -333,7 +333,8 @@ jobs:
 
       - name: Save completed Ninja outputs
         id: ninja_snapshot
-        if: inputs.checkpoint_ninja && steps.browser.outputs.deadline == 'true'
+        # Keep completed outputs available while investigating a failed Ninja edge.
+        if: ${{ !cancelled() && inputs.checkpoint_ninja && (steps.browser.outputs.deadline == 'true' || steps.browser.outcome == 'failure') }}
         continue-on-error: true
         timeout-minutes: 8
         shell: pwsh
@@ -348,7 +349,7 @@ jobs:
 
       - name: Upload the Ninja output checkpoint
         id: ninja_save
-        if: steps.ninja_snapshot.outcome == 'success'
+        if: ${{ !cancelled() && steps.ninja_snapshot.outcome == 'success' }}
         continue-on-error: true
         timeout-minutes: 10
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -358,7 +359,7 @@ jobs:
 
       - name: Verify the Ninja checkpoint can be restored
         id: ninja_probe
-        if: steps.ninja_save.outcome == 'success'
+        if: ${{ !cancelled() && steps.ninja_save.outcome == 'success' }}
         continue-on-error: true
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
