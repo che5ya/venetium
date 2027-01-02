@@ -56,7 +56,8 @@ jobs:
           $msvc = Join-Path $tools.FullName 'include'
           $obj = Join-Path $work 'probe.obj'
           $includes = @("-imsvc$msvc", "-imsvc$headers/shared", "-imsvc$headers/um", "-imsvc$headers/ucrt")
-          clang-cl.exe --target=thumbv7a-pc-windows-msvc /nologo /c $probe "/Fo$obj" @includes
+          $defines = @('-DWIN32_LEAN_AND_MEAN', '-D_WIN32_WINNT=0x0A00', '-DWINVER=0x0A00')
+          clang-cl.exe --target=thumbv7a-pc-windows-msvc /nologo /c $probe "/Fo$obj" @includes @defines
           if ($LASTEXITCODE -ne 0) { throw 'NDF declarations failed to compile' }
           $armLib = Join-Path $sdk 'Lib/10.0.19041.0/um/arm/ndfapi.lib'
           $dll = Join-Path $work 'probe.dll'
