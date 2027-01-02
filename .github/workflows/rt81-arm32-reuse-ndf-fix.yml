@@ -14,11 +14,8 @@ jobs:
   build:
     uses: ./.github/workflows/rt81-arm32-portable-build.yml
     with:
-      initial_resume_from: rt81-full-v1-Windows-53191432772-1-1
-      initial_resume_ninja_from: rt81-ninja-v1-Windows-53191432772-1-1
-      initial_resume_ninja_revision: 117df36211b39d6dcd4428fa9f2be887ee8ec2fe
-      initial_rebuild_ninja_source: src/chrome/browser/net/net_error_diagnostics_dialog_win.cc
+      initial_resume_from: rt81-full-v1-Windows-53233174357-1-1
+      initial_resume_ninja_from: rt81-ninja-v1-Windows-53222720973-1-1
+      initial_resume_ninja_revision: 7d21627c5832d99d172734a79f58dc63e6f3d320
       checkpoint_ninja: true
       rebuild_ninja_bindgen: true
-      merge_warm_cache: true
-      warm_artifact_run: '53183542401'
