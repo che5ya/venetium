@@ -36,6 +36,8 @@ $assemblyPatch = Join-Path $repo 'deps/rt81-assemble-without-sccache.patch'
 Invoke-Native { git -C $src apply --whitespace=error $assemblyPatch }
 $eigenPatch = Join-Path $repo 'deps/rt81-eigen-arm32-intrinsics.patch'
 Invoke-Native { git -C "$src/third_party/eigen3/src" apply --whitespace=error $eigenPatch }
+$ndfapiPatch = Join-Path $repo 'deps/rt81-ndfapi-sdk-compat.patch'
+Invoke-Native { git -C $src apply --whitespace=error $ndfapiPatch }
 
 $nativeMsePatch = Join-Path $repo 'patches/experimental/rt81-playready-native-mse.patch'
 Invoke-Native { git -C $src apply --whitespace=error $nativeMsePatch }

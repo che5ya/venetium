@@ -1,0 +1,69 @@
+name: Verify the ARM32 Windows network diagnostics SDK fix
+
+on:
+  push:
+    branches: [codex/rt81-win-sdk-fixes]
+    paths:
+      - .github/workflows/rt81-ndfapi-sdk-fix.yml
+      - deps/rt81-ndfapi-sdk-compat.patch
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compile and link the patched NDF declarations as Thumb-2
+        shell: pwsh
+        run: |
+          $work = Join-Path $env:RUNNER_TEMP 'rt81-ndfapi-sdk-fix'
+          $path = 'chrome/browser/net/net_error_diagnostics_dialog_win.cc'
+          $source = Join-Path $work $path
+          New-Item -ItemType Directory -Path (Split-Path -Parent $source) -Force | Out-Null
+          $rev = 'a432ac4385eeea1fffb88bb8785f778918a1a322'
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/chromium/chromium/$rev/$path" -OutFile $source
+          git -C $work apply --whitespace=error "$env:GITHUB_WORKSPACE/deps/rt81-ndfapi-sdk-compat.patch"
+          if ($LASTEXITCODE -ne 0) { throw 'The NDF SDK patch did not apply' }
+          $lines = Get-Content -LiteralPath $source
+          $preamble = $lines[([array]::IndexOf($lines, '#include <windows.h>'))..(([array]::IndexOf($lines, '#include <memory>')) - 1)]
+          $probe = Join-Path $work 'probe.cc'
+          $preamble | Set-Content $probe -Encoding ascii
+          @'
+          #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+          extern "C" __declspec(dllexport) HRESULT Probe(LPCWSTR url, HWND parent) {
+            NDFHANDLE incident = nullptr;
+            HRESULT result = NdfCreateWebIncident(url, &incident);
+            if (SUCCEEDED(result)) {
+              result = NdfExecuteDiagnosis(incident, parent);
+              NdfCloseIncident(incident);
+            }
+            return result;
+          }
+          '@ | Add-Content $probe -Encoding ascii
+
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -version '[17.0,18.0)' -latest -products '*' -property installationPath
+          $tools = Get-ChildItem -LiteralPath "$vs/VC/Tools/MSVC" -Directory |
+            Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+          $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits/10'
+          $headers = Join-Path $sdk 'Include/10.0.26100.0'
+          $msvc = Join-Path $tools.FullName 'include'
+          $obj = Join-Path $work 'probe.obj'
+          $includes = @("-imsvc$msvc", "-imsvc$headers/shared", "-imsvc$headers/um", "-imsvc$headers/ucrt")
+          clang-cl.exe --target=thumbv7a-pc-windows-msvc /nologo /c $probe "/Fo$obj" @includes
+          if ($LASTEXITCODE -ne 0) { throw 'NDF declarations failed to compile' }
+          $armLib = Join-Path $sdk 'Lib/10.0.19041.0/um/arm/ndfapi.lib'
+          $dll = Join-Path $work 'probe.dll'
+          lld-link.exe /machine:arm /dll /noentry /nodefaultlib "/out:$dll" $obj $armLib
+          if ($LASTEXITCODE -ne 0) { throw 'NDF ABI failed to link on ARM32' }
+          $result = llvm-readobj.exe --file-headers --coff-imports $dll
+          if ($LASTEXITCODE -ne 0 -or ($result -join [Environment]::NewLine) -notmatch 'IMAGE_FILE_MACHINE_ARMNT') {
+            throw 'Expected an ARMNT DLL'
+          }
+          $result | Select-String 'IMAGE_FILE_MACHINE_ARMNT|NdfCreateWebIncident|NdfExecuteDiagnosis|NdfCloseIncident'

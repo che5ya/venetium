@@ -1,0 +1,23 @@
+--- a/chrome/browser/net/net_error_diagnostics_dialog_win.cc
++++ b/chrome/browser/net/net_error_diagnostics_dialog_win.cc
+@@ -7,7 +7,20 @@
+ #include <windows.h>
+ #include <winsock2.h>
+
++#include <objbase.h>
++
++// Windows SDK 10.0.26100's ndfapi.h uses a deprecation macro that the
++// normal Win32 headers do not expose. Supply the SDK declaration locally.
++#if !defined(DEPRECATED_STDAPI)
++#define VENETIUM_NDFAPI_DEPRECATED_STDAPI
++#define DEPRECATED_STDAPI(message) \
++  EXTERN_C __declspec(deprecated(message)) HRESULT STDAPICALLTYPE
++#endif
+ #include <ndfapi.h>
++#if defined(VENETIUM_NDFAPI_DEPRECATED_STDAPI)
++#undef DEPRECATED_STDAPI
++#undef VENETIUM_NDFAPI_DEPRECATED_STDAPI
++#endif
+
+ #include <memory>
+ #include <string>
