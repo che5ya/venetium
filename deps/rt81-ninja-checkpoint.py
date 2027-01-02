@@ -104,38 +104,42 @@ def save(ninja, root, out, archive, identity, max_bytes):
     completed = successful_outputs(out)
     # Reserve space for the Ninja logs, manifest and ZIP central directory.
     limit = max_bytes - min(max_bytes // 4, 128 << 20)
-    with archive.open("xb") as stream, zipfile.ZipFile(
-        stream, "w", zipfile.ZIP_DEFLATED, compresslevel=1
-    ) as checkpoint:
-        for name in sorted(completed, key=output_order):
-            path = inside(out, name)
-            stats = path.stat()
-            if limit and stream.tell() + stats.st_size + (64 << 10) > limit:
-                continue
-            record = completed[name]
-            digest = file_hash(path)
-            old = old_outputs.get(name)
-            if old is not None and record == old[2] and digest != old[1]:
-                # A rebuild changed the output but never recorded success.
-                continue
-            outputs[name] = [stats.st_mtime_ns, digest, record]
-            checkpoint.write(path, f"out/{name}")
-        if not outputs:
-            raise ValueError("No completed Ninja outputs are available")
-        for name in STATE_FILES:
-            path = out / name
-            if path.is_file():
-                checkpoint.write(path, "out/" + name)
-        metadata = {
-            "identity": identity,
-            "graph": graph_hash(out),
-            "ninja": file_hash(ninja),
-            "inputs": input_state,
-            "outputs": outputs,
-        }
-        checkpoint.writestr(METADATA, json.dumps(metadata))
-    if max_bytes and archive.stat().st_size > max_bytes:
-        raise ValueError("The Ninja output checkpoint exceeds its cache budget")
+    # A resumed job may still have the downloaded checkpoint at this path.
+    with TemporaryDirectory(prefix="ninja-save-", dir=archive.parent) as staging_dir:
+        staged_archive = Path(staging_dir) / archive.name
+        with staged_archive.open("xb") as stream, zipfile.ZipFile(
+            stream, "w", zipfile.ZIP_DEFLATED, compresslevel=1
+        ) as checkpoint:
+            for name in sorted(completed, key=output_order):
+                path = inside(out, name)
+                stats = path.stat()
+                if limit and stream.tell() + stats.st_size + (64 << 10) > limit:
+                    continue
+                record = completed[name]
+                digest = file_hash(path)
+                old = old_outputs.get(name)
+                if old is not None and record == old[2] and digest != old[1]:
+                    # A rebuild changed the output but never recorded success.
+                    continue
+                outputs[name] = [stats.st_mtime_ns, digest, record]
+                checkpoint.write(path, f"out/{name}")
+            if not outputs:
+                raise ValueError("No completed Ninja outputs are available")
+            for name in STATE_FILES:
+                path = out / name
+                if path.is_file():
+                    checkpoint.write(path, "out/" + name)
+            metadata = {
+                "identity": identity,
+                "graph": graph_hash(out),
+                "ninja": file_hash(ninja),
+                "inputs": input_state,
+                "outputs": outputs,
+            }
+            checkpoint.writestr(METADATA, json.dumps(metadata))
+        if max_bytes and staged_archive.stat().st_size > max_bytes:
+            raise ValueError("The Ninja output checkpoint exceeds its cache budget")
+        staged_archive.replace(archive)
     print(f"Saved {len(outputs):,} of {len(completed):,} completed outputs "
           f"and {len(input_state):,} input timestamps")
 

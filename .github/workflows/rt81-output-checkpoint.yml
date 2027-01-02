@@ -79,8 +79,13 @@ jobs:
           }
           $commands
           Invoke-Native { & $ninja -C $out chrome }
-          $completeArchive = Join-Path $work 'complete-checkpoint.zip'
-          Invoke-Native { python $checkpoint save $ninja $root $out $completeArchive fixture --max-bytes (8MB) }
+          $previousHash = (Get-FileHash -LiteralPath $archive).Hash
+          python $checkpoint save $ninja $root $out $archive fixture --max-bytes 1
+          if ($LASTEXITCODE -eq 0 -or (Get-FileHash -LiteralPath $archive).Hash -ne $previousHash) {
+            throw 'A failed save must preserve the previous checkpoint'
+          }
+          $global:LASTEXITCODE = 0
+          Invoke-Native { python $checkpoint save $ninja $root $out $archive fixture --max-bytes (8MB) }
 
           Move-Item -LiteralPath $root -Destination "$work/restored"
           New-Fixture
@@ -97,7 +102,7 @@ jobs:
           $firstSource = "$root/first.c"
           (Get-Content -LiteralPath $firstSource -Raw).Replace('LOCAL + AVAILABLE', 'LOCAL + AVAILABLE + 1') |
             Set-Content -LiteralPath $firstSource -Encoding ascii
-          Invoke-Native { python $checkpoint restore $ninja $root $out $completeArchive fixture --rebuild-input first.c }
+          Invoke-Native { python $checkpoint restore $ninja $root $out $archive fixture --rebuild-input first.c }
           $commands = (Invoke-Native { & $ninja -C $out -n -v chrome }) -join [Environment]::NewLine
           if ($commands -notmatch 'first\.obj' -or $commands -match 'second\.obj|shutil\.copyfile') {
             throw "Expected only the changed compilation: $commands"
@@ -108,7 +113,7 @@ jobs:
           Move-Item -LiteralPath $root -Destination "$work/changed-source"
           New-Fixture
           'rebuilt tool' | Set-Content "$root/bindgen/bin/bindgen.exe" -Encoding ascii
-          Invoke-Native { python $checkpoint restore $ninja $root $out $completeArchive fixture --rebuild-input bindgen/bin/bindgen.exe }
+          Invoke-Native { python $checkpoint restore $ninja $root $out $archive fixture --rebuild-input bindgen/bin/bindgen.exe }
           $commands = (Invoke-Native { & $ninja -C $out -n -v chrome }) -join [Environment]::NewLine
           if ($commands -notmatch 'first\.obj' -or $commands -notmatch 'shutil\.copyfile' -or $commands -match 'second\.obj') {
             throw "Expected only outputs that depend on the changed host tool: $commands"
