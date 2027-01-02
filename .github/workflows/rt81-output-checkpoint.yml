@@ -42,6 +42,8 @@ jobs:
           Expand-Archive -LiteralPath $ninjaZip -DestinationPath $work
           function New-Fixture {
             New-Item -ItemType Directory -Path $out -Force | Out-Null
+            New-Item -ItemType Directory -Path "$root/bindgen/bin" -Force | Out-Null
+            'original tool' | Set-Content "$root/bindgen/bin/bindgen.exe" -Encoding ascii
             '#define AVAILABLE 11' | Set-Content "$root/seed.h" -Encoding ascii
             '#define LOCAL 7' | Set-Content "$root/local.h" -Encoding ascii
             @'
@@ -57,7 +59,7 @@ jobs:
           rule generate
             command = python -c "import shutil, sys; shutil.copyfile(sys.argv[1], sys.argv[2])" $in $out
             restat = 1
-          build generated.h: generate ../seed.h
+          build generated.h: generate ../seed.h | ../bindgen/bin/bindgen.exe
           build first.obj: compile ../first.c | generated.h
           build second.obj: compile ../second.c
           build chrome: phony first.obj second.obj
@@ -95,10 +97,21 @@ jobs:
           $firstSource = "$root/first.c"
           (Get-Content -LiteralPath $firstSource -Raw).Replace('LOCAL + AVAILABLE', 'LOCAL + AVAILABLE + 1') |
             Set-Content -LiteralPath $firstSource -Encoding ascii
-          Invoke-Native { python $checkpoint restore $ninja $root $out $completeArchive fixture --rebuild-source first.c }
+          Invoke-Native { python $checkpoint restore $ninja $root $out $completeArchive fixture --rebuild-input first.c }
           $commands = (Invoke-Native { & $ninja -C $out -n -v chrome }) -join [Environment]::NewLine
           if ($commands -notmatch 'first\.obj' -or $commands -match 'second\.obj|shutil\.copyfile') {
             throw "Expected only the changed compilation: $commands"
+          }
+          $commands
+          Invoke-Native { & $ninja -C $out chrome }
+
+          Move-Item -LiteralPath $root -Destination "$work/changed-source"
+          New-Fixture
+          'rebuilt tool' | Set-Content "$root/bindgen/bin/bindgen.exe" -Encoding ascii
+          Invoke-Native { python $checkpoint restore $ninja $root $out $completeArchive fixture --rebuild-input bindgen/bin/bindgen.exe }
+          $commands = (Invoke-Native { & $ninja -C $out -n -v chrome }) -join [Environment]::NewLine
+          if ($commands -notmatch 'first\.obj' -or $commands -notmatch 'shutil\.copyfile' -or $commands -match 'second\.obj') {
+            throw "Expected only outputs that depend on the changed host tool: $commands"
           }
           $commands
           Invoke-Native { & $ninja -C $out chrome }

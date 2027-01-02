@@ -9,11 +9,13 @@ import shlex
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
+import time
 import zipfile
 
 
 METADATA = ".rt81-output-checkpoint.json"
 STATE_FILES = (".ninja_log", ".ninja_deps")
+BINDGEN = "bindgen/bin/bindgen.exe"
 
 
 def file_hash(path):
@@ -39,11 +41,14 @@ def ninja_lines(ninja, out, *tool_args):
             raise ValueError(f"Ninja tool failed: {' '.join(tool_args)}")
 
 
-def input_paths(ninja, out, root):
-    names = set()
+def declared_input_names(ninja, out):
     for line in ninja_lines(ninja, out, "inputs", "chrome"):
         if line:
-            names.add(line.strip('"') if os.name == "nt" else shlex.split(line)[0])
+            yield line.strip('"') if os.name == "nt" else shlex.split(line)[0]
+
+
+def input_paths(ninja, out, root):
+    names = set(declared_input_names(ninja, out))
     for line in ninja_lines(ninja, out, "deps"):
         if line.startswith("    "):
             names.add(line[4:])
@@ -135,45 +140,56 @@ def save(ninja, root, out, archive, identity, max_bytes):
           f"and {len(input_state):,} input timestamps")
 
 
-def compiled_outputs_for_source(ninja, out, source):
-    if source.suffix not in (".c", ".cc", ".cpp"):
-        raise ValueError("Only a single compiled source can be rebuilt from a prior checkpoint")
-    target = Path(os.path.relpath(source, out)).as_posix()
-    lines = list(ninja_lines(ninja, out, "query", target))
-    if "  outputs:" not in lines:
-        raise ValueError(f"Ninja did not report outputs for {target}")
-    outputs = [Path(line.strip()).as_posix()
-               for line in lines[lines.index("  outputs:") + 1:] if line.startswith("    ")]
-    if not outputs or any(not name.endswith(".obj") for name in outputs):
-        raise ValueError(f"The changed source has unexpected Ninja outputs: {target}")
-    return {os.path.normcase(name) for name in outputs}
+def outputs_for_changed_input(ninja, out, name, path):
+    is_source = path.suffix in (".c", ".cc", ".cpp")
+    if not is_source and name != BINDGEN:
+        raise ValueError(f"Unsupported changed build input: {name}")
+    aliases = {alias for alias in declared_input_names(ninja, out)
+               if Path(os.path.abspath(out / alias)) == path}
+    outputs = set()
+    for alias in sorted(aliases):
+        lines = list(ninja_lines(ninja, out, "query", alias))
+        if "  outputs:" in lines:
+            outputs.update(Path(line.strip()).as_posix()
+                           for line in lines[lines.index("  outputs:") + 1:] if line.startswith("    "))
+    if not outputs or (is_source and any(not output.endswith(".obj") for output in outputs)):
+        raise ValueError(f"The changed input has unexpected Ninja outputs: {name}")
+    return {os.path.normcase(output) for output in outputs}
 
 
-def restore(ninja, root, out, archive, identity, rebuild_source):
+def restore(ninja, root, out, archive, identity, rebuild_inputs):
     with zipfile.ZipFile(archive) as checkpoint:
         metadata = json.loads(checkpoint.read(METADATA))
-        if (metadata["identity"] != identity or metadata["graph"] != graph_hash(out)
-                or metadata["ninja"] != file_hash(ninja)):
-            raise ValueError("The checkout, Ninja or build graph changed")
-        if rebuild_source and rebuild_source not in metadata["inputs"]:
-            raise ValueError(f"The checkpoint has no input record for {rebuild_source}")
+        if metadata["identity"] != identity:
+            raise ValueError("The checkpoint revision or Windows runner image changed")
+        if metadata["ninja"] != file_hash(ninja) or metadata["graph"] != graph_hash(out):
+            raise ValueError("The Ninja executable or build graph changed")
+        if not rebuild_inputs.issubset(metadata["inputs"]):
+            raise ValueError("The checkpoint does not record all requested rebuild inputs")
 
         inputs = []
         invalidated = set()
+        changed = []
         for name, (mtime, digest) in metadata["inputs"].items():
             path = inside(root, name)
             stats = path.stat()
             if file_hash(path) != digest:
-                if name != rebuild_source:
+                if name not in rebuild_inputs:
                     raise ValueError(f"Build input changed: {name}")
-                invalidated = compiled_outputs_for_source(ninja, out, path)
+                invalidated.update(outputs_for_changed_input(ninja, out, name, path))
+                changed.append((name, path, stats.st_atime_ns))
                 continue
             inputs.append((path, stats.st_atime_ns, mtime))
 
         if invalidated:
+            fresh_mtime = time.time_ns()
+            if fresh_mtime <= max(record[0] for record in metadata["outputs"].values()):
+                raise ValueError("The runner clock cannot invalidate outputs from the checkpoint")
             metadata["outputs"] = {name: record for name, record in metadata["outputs"].items()
                                    if os.path.normcase(name) not in invalidated}
-            print(f"Rebuilding {rebuild_source} and its dependents")
+            for name, path, atime in changed:
+                inputs.append((path, atime, fresh_mtime))
+                print(f"Rebuilding outputs affected by {name}")
 
         with TemporaryDirectory(prefix="ninja-restore-", dir=out.parent) as staging_dir:
             staging = Path(staging_dir)
@@ -212,14 +228,14 @@ def main():
     parser.add_argument("archive", type=Path)
     parser.add_argument("identity")
     parser.add_argument("--max-bytes", type=int, default=0)
-    parser.add_argument("--rebuild-source", default="")
+    parser.add_argument("--rebuild-input", action="append", default=[])
     options = parser.parse_args()
     paths = (options.ninja.absolute(), options.root.absolute(),
              options.out.absolute(), options.archive.absolute())
     if options.operation == "save":
         save(*paths, options.identity, options.max_bytes)
     else:
-        restore(*paths, options.identity, options.rebuild_source)
+        restore(*paths, options.identity, set(options.rebuild_input))
 
 
 if __name__ == "__main__":
