@@ -135,20 +135,45 @@ def save(ninja, root, out, archive, identity, max_bytes):
           f"and {len(input_state):,} input timestamps")
 
 
-def restore(ninja, root, out, archive, identity):
+def compiled_outputs_for_source(ninja, out, source):
+    if source.suffix not in (".c", ".cc", ".cpp"):
+        raise ValueError("Only a single compiled source can be rebuilt from a prior checkpoint")
+    target = Path(os.path.relpath(source, out)).as_posix()
+    lines = list(ninja_lines(ninja, out, "query", target))
+    if "  outputs:" not in lines:
+        raise ValueError(f"Ninja did not report outputs for {target}")
+    outputs = [Path(line.strip()).as_posix()
+               for line in lines[lines.index("  outputs:") + 1:] if line.startswith("    ")]
+    if not outputs or any(not name.endswith(".obj") for name in outputs):
+        raise ValueError(f"The changed source has unexpected Ninja outputs: {target}")
+    return {os.path.normcase(name) for name in outputs}
+
+
+def restore(ninja, root, out, archive, identity, rebuild_source):
     with zipfile.ZipFile(archive) as checkpoint:
         metadata = json.loads(checkpoint.read(METADATA))
         if (metadata["identity"] != identity or metadata["graph"] != graph_hash(out)
                 or metadata["ninja"] != file_hash(ninja)):
             raise ValueError("The checkout, Ninja or build graph changed")
+        if rebuild_source and rebuild_source not in metadata["inputs"]:
+            raise ValueError(f"The checkpoint has no input record for {rebuild_source}")
 
         inputs = []
+        invalidated = set()
         for name, (mtime, digest) in metadata["inputs"].items():
             path = inside(root, name)
             stats = path.stat()
             if file_hash(path) != digest:
-                raise ValueError(f"Build input changed: {name}")
+                if name != rebuild_source:
+                    raise ValueError(f"Build input changed: {name}")
+                invalidated = compiled_outputs_for_source(ninja, out, path)
+                continue
             inputs.append((path, stats.st_atime_ns, mtime))
+
+        if invalidated:
+            metadata["outputs"] = {name: record for name, record in metadata["outputs"].items()
+                                   if os.path.normcase(name) not in invalidated}
+            print(f"Rebuilding {rebuild_source} and its dependents")
 
         with TemporaryDirectory(prefix="ninja-restore-", dir=out.parent) as staging_dir:
             staging = Path(staging_dir)
@@ -187,13 +212,14 @@ def main():
     parser.add_argument("archive", type=Path)
     parser.add_argument("identity")
     parser.add_argument("--max-bytes", type=int, default=0)
+    parser.add_argument("--rebuild-source", default="")
     options = parser.parse_args()
     paths = (options.ninja.absolute(), options.root.absolute(),
              options.out.absolute(), options.archive.absolute())
     if options.operation == "save":
         save(*paths, options.identity, options.max_bytes)
     else:
-        restore(*paths, options.identity)
+        restore(*paths, options.identity, options.rebuild_source)
 
 
 if __name__ == "__main__":
