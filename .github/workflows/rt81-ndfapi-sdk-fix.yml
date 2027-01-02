@@ -36,12 +36,12 @@ jobs:
           $preamble | Set-Content $probe -Encoding ascii
           @'
           #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-          extern "C" __declspec(dllexport) HRESULT Probe(LPCWSTR url, HWND parent) {
-            NDFHANDLE incident = nullptr;
-            HRESULT result = NdfCreateWebIncident(url, &incident);
+          extern "C" __declspec(dllexport) HRESULT Probe(LPCWSTR url, HWND parent,
+                                                        NDFHANDLE* incident) {
+            HRESULT result = NdfCreateWebIncident(url, incident);
             if (SUCCEEDED(result)) {
-              result = NdfExecuteDiagnosis(incident, parent);
-              NdfCloseIncident(incident);
+              result = NdfExecuteDiagnosis(*incident, parent);
+              NdfCloseIncident(*incident);
             }
             return result;
           }
